@@ -161,3 +161,9 @@ MCP 结果和 `jobs.list` 不返回主机文件系统路径；完整且成功的
 HTTP MCP 默认开放订单预览。要允许正式提交，在 HTTP 服务的私有配置中设置 `"allowOrderCreation": true`，然后重启服务。创单使用第一个 ERP 账号。该账号需要市场订单创建权限。启用后，持有该服务 Bearer token 的客户端可提交市场订单。
 
 用 `erp_discover({ operation: 'market_order_create' })` 查看参数和服务状态。调用示例见[创建红人市场订单](./mcp.md#创建红人市场订单)。
+
+### 发送企微审核通知
+
+在 MCP 服务进程的私有环境中设置 `ORDER_REVIEW_WEBHOOK_URL`，然后重启服务。可使用与 submitter 相同的企微群机器人。每张创建成功的订单会发送一条「订单号 待审核」。
+
+订单任务每组返回 `reviewNotification`。值为 `sent` 时，企微已确认接收。值为 `failed` 时，通知配置无效或企微请求失败。值为 `not_configured` 时，服务缺少机器人配置。值为 `unconfirmed` 或 `pending` 时，先在企微群核对是否收到消息，再决定是否补发。通知结果独立于 ERP 创单结果。

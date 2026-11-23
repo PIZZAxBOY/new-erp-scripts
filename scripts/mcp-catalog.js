@@ -100,7 +100,7 @@ function metadata(entry) {
 
 function requirementsFor(entry, args) {
   const requirements = ['Requires a fresh saved personal ERP login. Business validators enforce required filters and valid values.'];
-  if (entry.effect === 'write') requirements.push('预览和正式提交分别使用稳定的 requestId。核对预览并获得用户授权后，以新的 requestId 和 dryRun=false 提交。查询 jobs.status 跟踪订单编号。提交结果不明确时先核对 ERP，避免重复下单。');
+  if (entry.effect === 'write') requirements.push('预览和正式提交分别使用稳定的 requestId。核对预览并获得用户授权后，以新的 requestId 和 dryRun=false 提交。查询 jobs.status 跟踪订单编号。提交结果不明确时先核对 ERP，避免重复下单。 每张已创建订单的 reviewNotification 字段记录企微审核通知结果。');
   if (entry.effect === 'export') requirements.push(entry.name === 'sales_volume_ranking'
     ? 'Requires a stable requestId (also for source=list). Poll jobs.status with the same jobId. Large JSON results become private artifacts; preview is truncated and must never be used for totals. Use jobs.read for complete stored rows, or jobs.sales_summary for monthly/yearly totals of a complete export SKU result (fetchAll=true). No new export or separate download authentication is needed for these helpers.'
     : 'Requires a stable requestId. Files are saved to a server-managed private artifact.');

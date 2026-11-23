@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '..');
 
 async function isolate(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-mcp-test-'));
-  const keys = ['NEW_ERP_SESSION_FILE', 'NEW_ERP_CONFIG', 'NEW_ERP_BASE_URL', 'NEW_ERP_TOKEN', 'NEW_ERP_USERNAME', 'NEW_ERP_PASSWORD', 'NEW_ERP_EXPORT_DIR'];
+  const keys = ['NEW_ERP_SESSION_FILE', 'NEW_ERP_CONFIG', 'NEW_ERP_BASE_URL', 'NEW_ERP_TOKEN', 'NEW_ERP_USERNAME', 'NEW_ERP_PASSWORD', 'NEW_ERP_EXPORT_DIR', 'ORDER_REVIEW_WEBHOOK_URL'];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
   process.env.NEW_ERP_SESSION_FILE = path.join(directory, 'session.json');
@@ -360,6 +360,8 @@ test('real stdio client initializes and calls tools without non-protocol stdout'
 test('MCP previews and creates grouped orders once, preserving the receipt on partial failure', async (t) => {
   await isolate(t);
   const baseUrl = 'https://orders.invalid';
+  const webhook = new URL('/cgi-bin/webhook/send?key=synthetic-key', 'https://qyapi.weixin.qq.com');
+  process.env.ORDER_REVIEW_WEBHOOK_URL = webhook.href;
   let refreshes = 0;
   const session = { baseUrl, username: 'synthetic-user', token: 'synthetic-token',
     async getSession(rejected) {
@@ -369,12 +371,23 @@ test('MCP previews and creates grouped orders once, preserving the receipt on pa
   };
   const client = await memoryClient(t, { auth: { requireSession: async () => session }, waitMs: 5000 });
   const submitted = [];
+  const notifications = [];
   const productRows = [
     { id: 11, sku: 'JY-PART', auction_site: 'JY' },
     { id: 12, sku: 'HX00000A', auction_site: 'HX' },
   ];
   let failOnHx = false;
   const fetchMock = t.mock.method(global, 'fetch', async (url, options) => {
+    if (String(url) === webhook.href) {
+      assert.equal(options.method, 'POST');
+      const message = JSON.parse(options.body);
+      assert.deepEqual(message, {
+        msgtype: 'text',
+        text: { content: `${100 + submitted.length} 待审核`, mentioned_list: [], mentioned_mobile_list: [] },
+      });
+      notifications.push(message.text.content);
+      return Response.json({ errcode: submitted.length === 2 ? 45009 : 0 });
+    }
     assert.equal(new URL(url).origin, baseUrl);
     const query = new URL(url).searchParams;
     const route = query.get('r');
@@ -420,13 +433,15 @@ test('MCP previews and creates grouped orders once, preserving the receipt on pa
   assert.equal(first.jobId, retry.jobId);
   const saved = payload(await execute(client, 'jobs.status', { jobId: first.jobId }));
   assert.deepEqual(saved.result.data.orderIds, ['101', '102']);
+  assert.deepEqual(saved.result.data.orders.map(order => order.reviewNotification), ['sent', 'failed']);
+  assert.deepEqual(notifications, ['101 待审核', '102 待审核']);
   assert.equal(submitted.length, 2);
   assert.equal(submitted[0].qty_string, '2');
   assert.equal(submitted[0].cpf, 'TEST-CPF');
   assert.equal(submitted[1].sku_string, 'HX00000A,HEE56V2');
   assert.match(submitted[1].descript, /HX00\*1/);
   const record = await fs.readFile(path.join(process.env.NEW_ERP_EXPORT_DIR, '.mcp-jobs', first.jobId, 'job.json'), 'utf8');
-  assert.doesNotMatch(record, /TEST-CPF|synthetic-token/);
+  assert.doesNotMatch(record, /TEST-CPF|synthetic-token|synthetic-key/);
 
   failOnHx = true;
   const failedCall = await execute(client, operation, write, 'submit-2');
@@ -434,9 +449,10 @@ test('MCP previews and creates grouped orders once, preserving the receipt on pa
   assert.equal(failedCall.isError, true);
   assert.equal(failed.error.code, 'ORDER_RESULT_UNCERTAIN');
   assert.deepEqual(failed.progress, { stage: 'submitting', project: 'HX',
-    orders: [{ project: 'JY', orderId: '103', logistic: '4PX-LYT-R-QC' }] });
+    orders: [{ project: 'JY', orderId: '103', logistic: '4PX-LYT-R-QC', reviewNotification: 'sent' }] });
   const failedReplay = payload(await execute(client, operation, write, 'submit-2'));
   assert.equal(failedReplay.jobId, failed.jobId);
   assert.equal(submitted.length, 4);
+  assert.deepEqual(notifications, ['101 待审核', '102 待审核', '103 待审核']);
   assert.equal(refreshes, 0);
 });

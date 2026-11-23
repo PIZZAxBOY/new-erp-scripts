@@ -85,6 +85,8 @@ erp_execute({
 
 正式提交后用 `jobs.status` 查看 `result.data.orderIds`。预览和提交各用一个请求编号。同一次调用重试时保留原编号，即使任务失败或中断。提交结果不明确时，查看任务的 `progress.orders` 和 `progress.project`，并在 ERP 中按红人编码核对后再决定是否补单。
 
+正式创单后，每张订单都会向已配置的企微机器人发送一条待审核通知。通过任务结果或 `progress.orders` 查看 `reviewNotification`。
+
 HTTP MCP 默认开放预览。管理员可为有创单权限的服务启用正式提交。见[远程 MCP 配置](./remote-mcp.md#启用正式创单)。
 
 ### 销量工具选择与查询成本

@@ -3,6 +3,7 @@ const { getBaseUrl, requestJson, resolveToken } = require('./shared.js');
 const { queryList, queryData } = require('./query.js');
 const { productsForAsin } = require('./product-asin.js');
 const { failure } = require('./mcp-job-store.js');
+const { notifyOrderReview } = require('./order-review-notification.js');
 
 const warehouses = { YS: 'YS', JY: 'ZS', HX: 'HX' };
 const countryChannels = new Map([['BR', '4PX-SPACKET-B1'], ['HK', 'SF-SY-TK']]);
@@ -127,7 +128,10 @@ async function main(params, { onProgress } = {}) {
     } catch {
       throw failure('ORDER_RESULT_UNCERTAIN', `${project} 订单提交未确认。请按红人编码核对 ERP 市场订单和任务进度，再决定是否补单。`);
     }
-    created.push({ project, orderId, logistic });
+    const order = { project, orderId, logistic, reviewNotification: 'pending' };
+    created.push(order);
+    await onProgress({ stage: 'submitted', orders: created });
+    order.reviewNotification = await notifyOrderReview(orderId);
     await onProgress({ stage: 'submitted', orders: created });
   }
   return { dryRun: false, orderIds: created.map(order => order.orderId), orders: created };
