@@ -55,9 +55,9 @@ function sanitizeRemoteOutput(value) {
   const output = {};
   for (const [key, item] of Object.entries(value)) {
     if (key === 'error' && item && typeof item === 'object') {
-      output[key] = item.code === 'LOGIN_REQUIRED'
-        ? remoteLoginGuide
-        : { code: item.code || 'EXECUTION_FAILED', message: '远程操作失败；请联系服务管理员检查服务状态。' };
+      if (item.code === 'LOGIN_REQUIRED') output[key] = remoteLoginGuide;
+      else if (['ORDER_PREPARATION_FAILED', 'ORDER_RESULT_UNCERTAIN'].includes(item.code)) output[key] = item;
+      else output[key] = { code: item.code || 'EXECUTION_FAILED', message: '远程操作失败；请联系服务管理员检查服务状态。' };
     } else output[key] = sanitizeRemoteOutput(item);
   }
   return output;
@@ -91,7 +91,7 @@ async function createServer(options = {}) {
     } catch (error) {
       if (Object.hasOwn(resultErrors, error.code || '')) return response({ error: { code: error.code, message: resultErrors[error.code] } }, true);
       if (error.code === 'LOGIN_REQUIRED') return response({ error: options.remote ? remoteLoginGuide : loginGuide }, true);
-      if (error.code === 'REMOTE_AUTH_MANAGEMENT_DISABLED') {
+      if (['REMOTE_AUTH_MANAGEMENT_DISABLED', 'ORDER_CREATION_DISABLED', 'REQUEST_ID_REQUIRED'].includes(error.code)) {
         return response({ error: { code: error.code, message: error.message } }, true);
       }
       const message = error.issues
@@ -118,7 +118,8 @@ async function createServer(options = {}) {
         ...description,
         requirements: description.requirements.map(requirement => requirement.startsWith('Requires a fresh saved personal ERP login.')
           ? 'Requires an active ERP session configured by the service administrator. Business validators enforce required filters and valid values.'
-          : requirement),
+          : requirement).concat(description.effect === 'write' && !options.allowOrderCreation
+            ? ['当前 HTTP 服务仅开放订单预览。正式提交需管理员启用 allowOrderCreation。'] : []),
       };
     }
     const words = (input.query || '').toLowerCase().split(/\s+/).filter(Boolean);
@@ -131,7 +132,7 @@ async function createServer(options = {}) {
   }, false));
 
   server.registerTool('erp_execute', {
-    description: '执行已发现的能力；导出需稳定 requestId，任务通过 jobs.status 查询。',
+    description: '执行已发现的能力。导出和创单需要稳定 requestId，任务通过 jobs.status 查询。',
     inputSchema: z.strictObject({ operation: z.string().trim().min(1).max(100),
       params: z.record(z.string(), z.unknown()).default({}), requestId: z.string().min(1).max(128).optional() }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -144,7 +145,7 @@ async function createServer(options = {}) {
       if (input.operation === 'auth.login') return auth.login();
       if (input.operation === 'auth.status') return auth.status();
       if (input.operation === 'auth.logout') return auth.logout();
-      const session = auth.requireSession();
+      const session = await auth.requireSession();
       if (input.operation === 'jobs.status') return jobs.status(params.jobId, session);
       if (input.operation === 'jobs.read') return jobs.readResult(params.jobId, session, params);
       if (input.operation === 'jobs.sales_summary') return jobs.summarizeSales(params.jobId, session);
@@ -154,7 +155,10 @@ async function createServer(options = {}) {
     }
     const operation = catalog.getOperation(input.operation);
     const params = operation.schema.parse(input.params);
-    return jobs.start(operation.name, params, auth.requireSession(), { requestId: input.requestId });
+    if (operation.effect === 'write' && options.remote && !options.allowOrderCreation && !params.dryRun) {
+      throw Object.assign(new Error('当前 HTTP 服务仅开放订单预览。'), { code: 'ORDER_CREATION_DISABLED' });
+    }
+    return jobs.start(operation.name, params, await auth.requireSession(), { requestId: input.requestId });
   }));
 
   const closeServer = server.close.bind(server);

@@ -12,7 +12,7 @@
 Authorization: Bearer <由管理员提供的访问令牌>
 ```
 
-服务拒绝错误的 `Host`、非精确配置的 `Origin`、查询参数令牌、无效 Bearer 令牌和超限请求体；不启用通配 CORS，也不信任 `Forwarded` / `X-Forwarded-*` 头。`GET /healthz` 仅公开 `{ "ok": true }`。HTTP 服务没有 ERP 登录界面或凭据输入字段；会话失效时，MCP 返回联系管理员的提示，管理员在主机上更新 ERP 会话。
+服务拒绝错误的 `Host`、非精确配置的 `Origin`、查询参数令牌、无效 Bearer 令牌和超限请求体；不启用通配 CORS，也不信任 `Forwarded` / `X-Forwarded-*` 头。`GET /healthz` 仅公开 `{ "ok": true }`。HTTP 服务没有 ERP 登录界面或凭据输入字段；服务端通过私有账号密码文件自动登录和续登，客户端无需维护 ERP token。MCP 的 Bearer 访问令牌仍用于认证客户端，与 ERP 登录凭据分开。
 
 ## 主机配置
 
@@ -26,8 +26,8 @@ Authorization: Bearer <由管理员提供的访问令牌>
   "port": 8443,
   "tokenFile": "/ABSOLUTE/PRIVATE/PATH/mcp-token",
   "dataDir": "/ABSOLUTE/PRIVATE/PATH/mcp-data",
-  "sessionFiles": [
-    "/ABSOLUTE/PRIVATE/PATH/session-one.json"
+  "credentialFiles": [
+    "/ABSOLUTE/PRIVATE/PATH/account-one.json"
   ],
   "maxParallelExports": 3,
   "singleAccountDays": 31,
@@ -47,7 +47,19 @@ Authorization: Bearer <由管理员提供的访问令牌>
 }
 ```
 
-`publicUrl` 必须是 HTTPS origin 加精确 `/mcp` 路径，不可包含用户信息、查询或片段；其 Host 及 Origin 用于严格校验。反向代理必须保留客户端的公开 Host/Origin，不要将 Host 改写为 loopback 地址，也不要依赖转发头完成认证。进程固定绑定回环地址，端口为 `1`–`65535` 的整数。`dataDir` 用于私有任务产物和独占进程锁；若锁仍存在（包括可能的陈旧锁），启动会失败关闭，管理员应先确认旧进程已停止，再人工检查并清理锁。`sessionFiles` 必须包含至少一个不同的绝对路径，不再限制为三个；读取时会验证所有会话文件安全性、身份和有效期。
+`publicUrl` 必须是 HTTPS origin 加精确 `/mcp` 路径，不可包含用户信息、查询或片段；其 Host 及 Origin 用于严格校验。反向代理必须保留客户端的公开 Host/Origin，不要将 Host 改写为 loopback 地址，也不要依赖转发头完成认证。进程固定绑定回环地址，端口为 `1`–`65535` 的整数。`dataDir` 用于私有任务产物和独占进程锁；若锁仍存在（包括可能的陈旧锁），启动会失败关闭，管理员应先确认旧进程已停止，再人工检查并清理锁。`credentialFiles` 必须包含至少一个不同的绝对路径，每个文件权限为 `600`、不是符号链接、最多 16 KiB，内容仅包含以下三个字段：
+
+```json
+{
+  "baseUrl": "https://erp.example.com",
+  "username": "your-erp-account",
+  "password": "your-erp-password"
+}
+```
+
+所有账号必须使用同一个 HTTPS ERP 地址，用户名和登录身份不能重复。首次查询或 `auth.status` 会自动登录；ERP 临时 token 只保存在进程内存中，进程重启后重新登录，不读写 token 会话文件。过期时自动续登，ERP 明确返回未登录时刷新并仅重试该请求一次；网络超时等不确定结果不会自动重试。并发调用共用同一账号的登录请求；登录失败后至少等待五秒才再次尝试。更改账号密码文件后重启服务生效。`auth.status` 返回 `authentication: "password"`、`autoLogin: true`；登录失败时提供 `reason: "ERP_LOGIN_FAILED"`，不返回账号、密码或 token。
+
+旧部署仍支持 `sessionFiles`，但它与 `credentialFiles` 必须二选一。迁移到自动登录时，用 `credentialFiles` 替换 `sessionFiles`，不要在账号密码文件中加入 token。旧会话模式仍需管理员手动更新过期会话。
 
 `maxParallelExports` 是管理员并发上限，范围为整数 `1`–`32`，省略时为 `3`。`singleAccountDays` 是单账号阈值，范围为整数 `1`–`366`，省略时为 `31`；按包含开始时刻到结束秒的实际持续时间判定。两者都只约束本服务提交的账号池导出。
 
@@ -59,11 +71,11 @@ Authorization: Bearer <由管理员提供的访问令牌>
 "poolScope": { "auctionSite": "JY", "productTypeCate": "5" }
 ```
 
-配置此范围是管理员的明确断言：所有配置的 ERP 会话已由管理员核实属于同一 HTTPS ERP origin、代表不同身份，并且对将要执行的导出拥有相同的数据访问权限。**测试夹具或一次性检查不能证明权限长期相同**；权限发生变化时应停用账号池并重新核验。`poolScope` 是启用开关，不再把分流限制在 JY 顶级物料这一种销量查询上。
+配置此范围是管理员的明确断言：所有配置的 ERP 账号已由管理员核实属于同一 HTTPS ERP origin、代表不同身份，并且对将要执行的导出拥有相同的数据访问权限。**测试夹具或一次性检查不能证明权限长期相同**；权限发生变化时应停用账号池并重新核验。`poolScope` 是启用开关，不再把分流限制在 JY 顶级物料这一种销量查询上。
 
 账号池对所有带时间范围、且持续时间超过 `singleAccountDays` 的导出分段。目前包括 `sales_volume_ranking` 的 CSV 模式、`sales_volume_export` 和未带 `taskId` 的 `packing_detail_export`。`export_game_products` 与 `export_outer_packages` 没有时间范围，仍由一个账号执行。`source: list` 不是导出。按 `mean` 排序的销量排名不能由分段相加，始终使用一个账号。不超过 `singleAccountDays` 的范围，或没有可用的日历月边界时，也只用一个账号。
 
-更长范围只考虑日历月边界，并要求首段和末段都至少 14 天；在有效边界中按实际时间长度尽量均分。实际段数不超过账号数、`maxParallelExports` 和有效边界允许的段数，使用 `sessionFiles` 中靠前的账号，不轮转。各段保留精确的起止时间，互不重叠也不遗漏；提交至少错开三秒。增加账号不保证等比例提速，ERP 负载和错峰等待都会影响耗时。
+更长范围只考虑日历月边界，并要求首段和末段都至少 14 天；在有效边界中按实际时间长度尽量均分。实际段数不超过账号数、`maxParallelExports` 和有效边界允许的段数，使用账号配置列表中靠前的账号，不轮转。各段保留精确的起止时间，互不重叠也不遗漏；提交至少错开三秒。增加账号不保证等比例提速，ERP 负载和错峰等待都会影响耗时。
 
 销量分段强制按月导出，再按 SKU、SKU+平台或平台合并。年度结果由月度数据累加。合并结果的 `mean` 为 `null`，不猜测均值口径；`exportParts` 表示实际合并段数。文件身份、聚合键、期间列和小计都要校验通过。任一段失败或输出文件身份冲突时，不返回部分结果。单段销量导出仍保存 ERP 原 GBK CSV；多段 `sales_volume_export` 写成一份 UTF-8 CSV。
 
@@ -71,7 +83,7 @@ Authorization: Bearer <由管理员提供的访问令牌>
 
 ### 添加更多服务端账号
 
-管理员使用本地登录流程生成新增账号的独立私有会话文件（权限 `600`），核验同源、不同身份和查询范围的数据权限等价，再将路径追加到 `sessionFiles`，按需要提高 `maxParallelExports`。等待运行和排队任务结束后重启独立 MCP 服务使配置生效，使用 `auth.status` 确认 `accounts` 与 `maxParallelExports`。任一配置账号过期或无效都会要求管理员处理，不静默跳过。远程客户端不需要任何账号设置，也不提供远程添加、登录或登出入口。
+管理员创建新增账号的独立私有账号密码文件（权限 `600`），核验同源、不同身份和查询范围的数据权限等价，再将路径追加到 `credentialFiles`，按需要提高 `maxParallelExports`。等待运行和排队任务结束后重启独立 MCP 服务使配置生效，使用 `auth.status` 确认 `accounts` 与 `maxParallelExports`。会话过期会自动续登；任一账号无法登录都会报告失败，不静默跳过。远程客户端不需要任何账号设置，也不提供远程添加、登录或登出入口。
 
 ### 远程销量数据存储与短期缓存
 
@@ -133,12 +145,19 @@ erp_execute({ operation: 'jobs.sales_summary', params: { jobId: '<原任务 jobI
 
 MCP 结果和 `jobs.list` 不返回主机文件系统路径；完整且成功的产物提供 `downloadUrl`。客户端必须携带同一个 Bearer 令牌访问 `/artifacts/<job-id>`。服务会检查任务所属会话、成功状态、产物完整性、固定文件名、目录包含关系、符号链接和私有文件权限；调用方不能指定文件路径。支持的附件为 `result.json`、`pages.ndjson`、`export.csv` 和 `export.xlsx`。
 
-客户端断开不会关闭共享任务运行时，已接受的任务可在同一服务进程中继续。主机服务进程重启会中断本地运行任务；不会自动或透明恢复。客户端应检查任务状态；仅在明确支持时由管理员或授权客户端显式恢复。过期 ERP 会话、权限变更和账号池配置由管理员处理。
+客户端断开不会关闭共享任务运行时，已接受的任务可在同一服务进程中继续。主机服务进程重启会中断本地运行任务；不会自动或透明恢复。客户端应检查任务状态；仅在明确支持时由管理员或授权客户端显式恢复。账号密码模式下会话过期自动续登；账号凭据失效、权限变更和账号池配置由管理员处理。
 
 ## 安全与运行边界
 
 - 仅在已配置 HTTPS 反向代理保护下公开服务；不要在公网直接提供明文 HTTP。
 - 一个 Bearer 令牌授权所有配置账号的能力，不能用于隔离不同用户或租户。
 - 不要向 MCP 客户端提供 ERP 用户名、密码或上游 token 输入；会话在主机上由管理员管理。
-- 查询只读 ERP 业务数据；导出仍可能在 ERP 下载中心创建导出任务。
+- 查询读取 ERP 业务数据。导出可能在 ERP 下载中心创建任务。正式创单需要显式开启。
 - 远程服务器与 stdio 服务器使用相同的业务工具；远程模式隐藏并拒绝 `auth.login` 和 `auth.logout`。
+
+
+## 启用正式创单
+
+HTTP MCP 默认开放订单预览。要允许正式提交，在 HTTP 服务的私有配置中设置 `"allowOrderCreation": true`，然后重启服务。创单使用第一个 ERP 账号。该账号需要市场订单创建权限。启用后，持有该服务 Bearer token 的客户端可提交市场订单。
+
+用 `erp_discover({ operation: 'market_order_create' })` 查看参数和服务状态。调用示例见[创建红人市场订单](./mcp.md#创建红人市场订单)。

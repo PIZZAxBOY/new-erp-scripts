@@ -39,7 +39,7 @@ codex mcp add new-erp -- new-erp-mcp
 
 旧的 `new-erp` 命令行子命令和随包技能已移除。请删除旧 MCP 配置并按上例重新注册、重启客户端；保存在包目录之外的登录会话会保留。本机 stdio 可执行入口是 MCP 服务 `new-erp-mcp`，不接受命令行参数。
 
-需要在个人主机提供 HTTPS 远程 MCP 时，见[远程服务配置](docs/remote-mcp.md)。客户端只配置服务 URL 和访问令牌；ERP 会话由服务管理员集中管理。
+需要在个人主机提供 HTTPS 远程 MCP 时，见[远程服务配置](docs/remote-mcp.md)。客户端只配置服务 URL 和访问令牌；远程账号池使用服务端私有账号密码配置自动登录和续登，无需维护 ERP token。
 
 ## 发现与执行
 
@@ -50,7 +50,7 @@ codex mcp add new-erp -- new-erp-mcp
 {"operation":"product_detail"}
 ```
 
-发现结果包含 25 项业务操作和 7 项本机辅助操作。业务能力覆盖商品与分类、SKU 图集、ASIN、销量、市场订单、库存、备货、装箱、配货、物流与导出。辅助操作为 `auth.login`、`auth.status`、`auth.logout`、`jobs.status`、`jobs.list`、`jobs.resume`、`jobs.cancel`。
+使用 `erp_discover` 查看业务和辅助操作。业务能力覆盖商品与分类、SKU 图集、ASIN、销量、市场订单查询与创建、库存、备货、装箱、配货、物流与导出。辅助操作为 `auth.login`、`auth.status`、`auth.logout`、`jobs.status`、`jobs.list`、`jobs.resume`、`jobs.cancel`。
 
 ```json
 {"operation":"product_detail","params":{"asin":"B012345678"}}

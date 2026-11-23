@@ -8,10 +8,13 @@ const { mergeXlsx } = require('./xlsx-merge.js');
 const { createSalesCache } = require('./sales-export-cache.js');
 const { createSalesDataStore, normalizeDataConfig } = require('./sales-data-store.js');
 const catalog = require('./mcp-catalog.js');
+const { createCredentialAccounts } = require('./remote-accounts.js');
 
-function createRemoteRuntime({ rootDir, sessionFiles, poolScope, maxParallelExports, singleAccountDays, salesCache, salesData }) {
+function createRemoteRuntime({ rootDir, sessionFiles, credentialFiles, poolScope, maxParallelExports, singleAccountDays, salesCache, salesData }) {
   let closed = false;
-  if (!Array.isArray(sessionFiles) || sessionFiles.length < 1) throw new Error('Configure at least one session file');
+  const files = credentialFiles || sessionFiles;
+  if (!Array.isArray(files) || files.length < 1 || (credentialFiles && sessionFiles)) throw new Error('Configure credentials or session files');
+  const accounts = credentialFiles ? createCredentialAccounts({ credentialFiles }) : null;
   const concurrency = normalizeParallelExports(maxParallelExports);
   const smallRangeDays = normalizeSingleAccountDays(singleAccountDays);
   const cache = createSalesCache({ rootDir, config: salesCache });
@@ -22,6 +25,7 @@ function createRemoteRuntime({ rootDir, sessionFiles, poolScope, maxParallelExpo
     throw new Error('Only explicitly verified JY top-level scope supports pooling');
   }
   function sessions() {
+    if (accounts) return accounts.sessions();
     try {
       if (closed) throw new Error();
       const values = sessionFiles.map(file => readSession(file));
@@ -36,8 +40,12 @@ function createRemoteRuntime({ rootDir, sessionFiles, poolScope, maxParallelExpo
     }
   }
   const auth = {
-    requireSession: () => sessions()[0],
+    requireSession: () => accounts ? sessions().then(values => values[0]) : sessions()[0],
     status() {
+      if (accounts) return sessions().then(() => ({ state: 'authenticated', loggedIn: true, accounts: files.length,
+        authentication: 'password', autoLogin: true, poolEnabled: Boolean(poolScope), maxParallelExports: concurrency }),
+      () => ({ state: 'login_required', loggedIn: false, accounts: files.length,
+        authentication: 'password', autoLogin: true, reason: 'ERP_LOGIN_FAILED' }));
       try { sessions(); return { state: 'authenticated', loggedIn: true, accounts: sessionFiles.length, poolEnabled: Boolean(poolScope), maxParallelExports: concurrency }; }
       catch { return { state: 'login_required', loggedIn: false, accounts: sessionFiles.length }; }
     },
@@ -62,8 +70,8 @@ function createRemoteRuntime({ rootDir, sessionFiles, poolScope, maxParallelExpo
     const operation = catalog.getOperation(name);
     if (name === 'sales_volume_export') return { ...operation, invoke(params, hooks) {
       return require('./sales-volume-export.js').main({ ...params, output: hooks.outputPath, onProgress: hooks.onProgress,
-        loadExport: options => {
-          const context = { identity: { accounts: sessions().map(ownerOf), poolScope, concurrency, smallRangeDays,
+        loadExport: async options => {
+          const context = { identity: { accounts: (await sessions()).map(ownerOf), poolScope, concurrency, smallRangeDays,
             cacheEpoch: salesCache?.epoch || '' } };
           const download = request => load(request, { sort: 'sales' });
           if (!dataConfig.enabled) return cache.load(options, context, () => download(options));
@@ -76,8 +84,8 @@ function createRemoteRuntime({ rootDir, sessionFiles, poolScope, maxParallelExpo
     if (name !== 'sales_volume_ranking') return operation;
     return { ...operation, invoke(params, hooks) {
       return require('./sales-volume-ranking.js').main({ ...params, onProgress: hooks.onProgress,
-        loadExport: options => {
-          const context = { identity: { accounts: sessions().map(ownerOf), poolScope, concurrency, smallRangeDays,
+        loadExport: async options => {
+          const context = { identity: { accounts: (await sessions()).map(ownerOf), poolScope, concurrency, smallRangeDays,
             mean: params.sort === 'mean', cacheEpoch: salesCache?.epoch || '' }, forceRefresh: params.forceRefresh };
           if (!dataConfig.enabled) return cache.load(options, context, () => load(options, { sort: params.sort }));
           const allowRangeReuse = params.sort !== 'mean';
@@ -85,7 +93,7 @@ function createRemoteRuntime({ rootDir, sessionFiles, poolScope, maxParallelExpo
         } });
     } };
   } });
-  return { auth, jobs, async close() { closed = true; await jobs.close(); await auth.close(); } };
+  return { auth, jobs, async close() { closed = true; accounts?.close(); await jobs.close(); await auth.close(); } };
 }
 
 module.exports = { createRemoteRuntime };

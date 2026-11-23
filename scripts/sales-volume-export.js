@@ -6,6 +6,7 @@ const {
   getBaseUrl,
   resolveToken,
   requestJson,
+  erpFetch,
   redactSensitiveText,
   requiredString,
 } = require('./shared.js');
@@ -150,7 +151,7 @@ async function downloadSalesCsv({ token, query, start, end, onProgress, beforeSu
   }
   if (Date.now() >= deadline) throw new CommandExecutionError(`sales export task ${task.id} exceeded 20 minutes`);
   await progress('downloading', task);
-  const response = await fetch(urlFor('/settings/download-center/download-file', { id: task.id }), {
+  const response = await erpFetch(urlFor('/settings/download-center/download-file', { id: task.id }), {
     headers: { token }, redirect: 'error', signal: AbortSignal.timeout(120000),
   });
   if (!response.ok || !/attachment/i.test(response.headers.get('content-disposition') || '')) {

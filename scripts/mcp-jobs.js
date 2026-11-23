@@ -6,6 +6,7 @@ const { createStore, ownerOf, canonical, digest, failure, alive } = require('./m
 const { adaptResult, consumePages, StreamFailure } = require('./mcp-artifacts.js');
 const { loadResult, resultPage, salesSummary } = require('./mcp-results.js');
 
+const ORDER_ERRORS = new Set(['ORDER_PREPARATION_FAILED', 'ORDER_RESULT_UNCERTAIN']);
 const ACTIVE = new Set(['queued', 'running']);
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -129,7 +130,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
     return null;
   }
 
-  async function run(entry, definition, session) {
+  async function run(entry, definition, session, params) {
     let release;
     const active = () => !closed && ACTIVE.has(entry.record.state);
     try {
@@ -142,7 +143,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
       const dir = store.jobDir(entry.record.jobId);
       const outputPath = path.join(dir, entry.record.operation === 'sales_volume_export' ? 'export.csv' : 'export.xlsx');
       const result = await withErpContext(session, async () => {
-        const value = await definition.invoke(structuredClone(entry.record.params), {
+        const value = await definition.invoke(structuredClone(params), {
           outputPath,
           onProgress: async progress => {
             if (!active()) throw failure('JOB_INTERRUPTED', 'The local worker stopped.');
@@ -150,6 +151,10 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
             for (const key of ['taskId', 'stage', 'status', 'phase', 'boxes']) {
               if (typeof progress?.[key] === 'string') saved[key] = progress[key].slice(0, 200);
               else if (typeof progress?.[key] === 'number' && Number.isFinite(progress[key])) saved[key] = progress[key];
+            }
+            if (definition.effect === 'write') {
+              saved.orders = structuredClone(progress.orders);
+              if (progress.project) saved.project = progress.project;
             }
             if (entry.record.operation === 'packing_detail_export' && typeof progress?.taskId === 'string' && progress.taskId) entry.record.checkpoint = { taskId: progress.taskId };
             entry.record.progress = saved;
@@ -174,7 +179,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
       const cause = error instanceof StreamFailure ? error.cause : error;
       entry.record.error = cause instanceof AuthRequiredError || cause?.code === 'LOGIN_REQUIRED'
         ? { code: 'LOGIN_REQUIRED', message: 'The ERP session needs browser login.' }
-        : { code: 'EXECUTION_FAILED', message: redactSensitiveText(cause?.message || 'ERP execution failed.', [session.token, session.username]).slice(0, 1200) };
+        : { code: definition.effect === 'write' && ORDER_ERRORS.has(cause?.code) ? cause.code : 'EXECUTION_FAILED', message: redactSensitiveText(cause?.message || 'ERP execution failed.', [session.token, session.username]).slice(0, 1200) };
       if (error instanceof StreamFailure) entry.record.result = error.partialResult;
       await persist(entry);
     } finally {
@@ -190,6 +195,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
     if (!definition) throw failure('UNKNOWN_OPERATION', 'Unknown ERP operation.');
     const parsed = definition.schema.parse(params);
     if (definition.effect === 'export' && requestId === undefined) throw failure('REQUEST_ID_REQUIRED', 'Exports require a stable requestId.');
+    if (definition.effect === 'write' && requestId === undefined) throw failure('REQUEST_ID_REQUIRED', 'Order creation and preview require a stable requestId.');
     if (requestId !== undefined && (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 200)) throw failure('INVALID_INPUT', 'requestId must be a nonempty string of at most 200 characters.');
     await store.init();
     if (closed) throw failure('JOBS_CLOSED', 'The local worker is closed.');
@@ -212,7 +218,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
     }
     const jobId = crypto.randomUUID();
     const now = new Date().toISOString();
-    const record = { jobId, operation, state: 'queued', createdAt: now, updatedAt: now, owner, params: parsed, fingerprint, process: { pid: process.pid, instance } };
+    const record = { jobId, operation, state: 'queued', createdAt: now, updatedAt: now, owner, ...(definition.effect !== 'write' ? { params: parsed } : {}), fingerprint, process: { pid: process.pid, instance } };
     if (operation === 'packing_detail_export' && parsed.taskId) record.checkpoint = { taskId: parsed.taskId };
     const entry = { record, writes: Promise.resolve() };
     await fs.mkdir(store.jobDir(jobId), { mode: 0o700 });
@@ -228,7 +234,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
       record.error = { code: 'PROCESS_INTERRUPTED', message: 'The local worker stopped. No automatic retry was made.' };
       await persist(entry);
     } else {
-      entry.done = run(entry, definition, { ...session }).catch(() => {});
+      entry.done = run(entry, definition, { ...session }, parsed).catch(() => {});
       if (waitMs) {
         let timer;
         await Promise.race([entry.done, new Promise(resolve => { timer = setTimeout(resolve, waitMs); })]);

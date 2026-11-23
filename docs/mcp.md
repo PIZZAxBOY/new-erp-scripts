@@ -40,9 +40,9 @@ erp_execute({ operation: 'auth.login', params: {} })
 | 工具 | 用法 |
 | --- | --- |
 | `erp_discover` | `query` 按关键词找能力；`operation` 返回参数、范围/成本提示及可用示例；都省略时列出目录。 |
-| `erp_execute` | 用 `operation`、`params` 执行；导出还需稳定的 `requestId`。 |
+| `erp_execute` | 用 `operation`、`params` 执行；导出和创单需要稳定的 `requestId`。 |
 
-目录覆盖现有 25 项业务能力：商品与分类、SKU 图集、ASIN 图片、销量与汇总、市场订单、库存与凭证、装箱与配货、外包装、物流与申报，以及全部导出。`auth.*` 和 `jobs.*` 也通过同一个入口按需调用。
+目录覆盖 26 项业务能力：商品与分类、SKU 图集、ASIN 图片、销量与汇总、市场订单、库存与凭证、装箱与配货、外包装、物流与申报，以及全部导出。`auth.*` 和 `jobs.*` 也通过同一个入口按需调用。
 
 ```js
 erp_discover({ query: '商品' })
@@ -58,6 +58,34 @@ ASIN 是示例值。其他业务参数以对应的 `erp_discover({ operation })`
 
 0.3 起，原四个直接 MCP 工具改为业务能力名称。例如原 `product_detail({ asin })` 改为上面的 `erp_execute` 调用。
 JavaScript API 保留原有入口；旧的终端子命令和随包技能已移除。
+
+### 创建红人市场订单
+
+用 `erp_discover({ operation: 'market_order_create' })` 查看参数。先预览订单。核对收货国家、发货仓、物流渠道、SKU 和数量后，再提交。
+
+```js
+const params = {
+	influencerCode: 'DEMO-CUSTOMER',
+	skus: ['DEMO-SKU', 'DEMO-SKU'],
+	logistics: { JY: '4PX-LYT-R-QC' },
+}
+
+erp_execute({ operation: 'market_order_create', requestId: 'sample-001-preview', params })
+erp_execute({
+	operation: 'market_order_create',
+	requestId: 'sample-001-submit',
+	params: { ...params, dryRun: false },
+})
+```
+
+- 红人须已在 ERP 建档。平台、收货国家和 CPF 默认来自档案。巴西订单需要 CPF，可用 `cpf` 覆盖。创单使用 ERP 中已登记的收货资料。
+- 重复填写 SKU 表示多件。设置 `useAsin: true` 时，每个 ASIN 必须匹配唯一 ERP SKU。
+- ERP 按 YS、JY、HX 拆单，JY 从 ZS 仓发货。HX 单自动加入飞机盒和质检备注。
+- `logistics` 接受各项目的 ERP 物流渠道编码。BR 和 HK 有预设渠道。其他带电订单默认选 OH，日本除外。所有其余订单须提供渠道编码。预览会显示每组带电状态和选用渠道。
+
+正式提交后用 `jobs.status` 查看 `result.data.orderIds`。预览和提交各用一个请求编号。同一次调用重试时保留原编号，即使任务失败或中断。提交结果不明确时，查看任务的 `progress.orders` 和 `progress.project`，并在 ERP 中按红人编码核对后再决定是否补单。
+
+HTTP MCP 默认开放预览。管理员可为有创单权限的服务启用正式提交。见[远程 MCP 配置](./remote-mcp.md#启用正式创单)。
 
 ### 销量工具选择与查询成本
 

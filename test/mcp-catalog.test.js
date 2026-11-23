@@ -38,7 +38,8 @@ const apiOperations = [
 test('the independent MCP registry preserves all business metadata and public API parity', async () => {
   const metadata = listOperations().map(({ name, description, effect }) => [name, description, effect])
     .sort(([a], [b]) => a.localeCompare(b));
-  assert.deepEqual(metadata, [...business.map(([name, description, effect]) => [name, description, effect]), ...apiOperations]
+  assert.deepEqual(metadata, [...business.map(([name, description, effect]) => [name, description, effect]), ...apiOperations,
+    ['market_order_create', '预览或创建红人市场订单，按 SKU 项目拆单', 'write']]
     .sort(([a], [b]) => a.localeCompare(b)));
   const expected = [...business.map(([name]) => name), ...apiOperations.map(([name]) => name)].sort();
   const api = await import('../index.mjs');
@@ -161,7 +162,7 @@ test('startup and listing load no business code and perform no config/session/ne
     global.fetch = () => { throw Error('unexpected network'); };
     require('node:child_process').spawnSync = () => { throw Error('unexpected process'); };
     const catalog = require('./scripts/mcp-catalog.js');
-    assert.equal(catalog.listOperations().length, 25);
+    assert.equal(catalog.listOperations().length, 26);
     assert.equal(catalog.listOperations('inventory').length, 1);
     assert.equal(require.cache[require.resolve('./scripts/shared.js')], undefined);
   `;

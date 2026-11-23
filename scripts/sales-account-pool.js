@@ -150,7 +150,7 @@ function createSplit({ getSessions, maxParallelExports, singleAccountDays, isAct
     return pending;
   }
   return async function split(start, end, worker, { accounts = 1 } = {}) {
-    const sessions = getSessions();
+    const sessions = await getSessions();
     if (!sessions.length) throw invalid('no ERP account is configured');
     const count = Math.min(sessions.length, concurrency, accounts);
     const ranges = splitMonths(start, end, count, smallRangeDays);

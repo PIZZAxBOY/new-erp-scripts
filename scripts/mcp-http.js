@@ -30,7 +30,7 @@ function invalidConfiguration() {
 
 function validateConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalidConfiguration();
-  const allowed = new Set(['publicUrl', 'port', 'tokenFile', 'dataDir', 'sessionFiles', 'poolScope', 'maxParallelExports', 'singleAccountDays', 'salesCache', 'salesData']);
+  const allowed = new Set(['publicUrl', 'port', 'tokenFile', 'dataDir', 'sessionFiles', 'credentialFiles', 'poolScope', 'maxParallelExports', 'singleAccountDays', 'salesCache', 'salesData', 'allowOrderCreation']);
   if (Object.keys(value).some(key => !allowed.has(key))) throw invalidConfiguration();
   if (typeof value.publicUrl !== 'string' || value.publicUrl.length > 2048) throw invalidConfiguration();
 
@@ -42,13 +42,16 @@ function validateConfig(value) {
   }
   if (!Number.isInteger(value.port) || value.port < 1 || value.port > 65535
     || typeof value.tokenFile !== 'string' || !path.isAbsolute(value.tokenFile)
-    || typeof value.dataDir !== 'string' || !path.isAbsolute(value.dataDir)
-    || !Array.isArray(value.sessionFiles) || value.sessionFiles.length < 1
-    || value.sessionFiles.some(file => typeof file !== 'string' || !path.isAbsolute(file))) {
+    || typeof value.dataDir !== 'string' || !path.isAbsolute(value.dataDir)) {
     throw invalidConfiguration();
   }
-  const sessionFiles = value.sessionFiles.map(file => path.resolve(file));
-  if (new Set(sessionFiles).size !== sessionFiles.length) throw invalidConfiguration();
+  const accountKeys = ['sessionFiles', 'credentialFiles'].filter(key => value[key] !== undefined);
+  if (accountKeys.length !== 1) throw invalidConfiguration();
+  const accountKey = accountKeys[0];
+  const files = value[accountKey];
+  if (!Array.isArray(files) || !files.length || files.some(file => typeof file !== 'string' || !path.isAbsolute(file))) throw invalidConfiguration();
+  const accountFiles = files.map(file => path.resolve(file));
+  if (new Set(accountFiles).size !== accountFiles.length) throw invalidConfiguration();
   let maxParallelExports;
   try { maxParallelExports = normalizeParallelExports(value.maxParallelExports); } catch { throw invalidConfiguration(); }
   let singleAccountDays, salesCache, salesData;
@@ -57,6 +60,8 @@ function validateConfig(value) {
     salesCache = normalizeCacheConfig(value.salesCache);
     salesData = normalizeDataConfig(value.salesData);
   } catch { throw invalidConfiguration(); }
+
+  if (value.allowOrderCreation !== undefined && typeof value.allowOrderCreation !== 'boolean') throw invalidConfiguration();
 
   let poolScope;
   if (Object.hasOwn(value, 'poolScope')) {
@@ -71,12 +76,13 @@ function validateConfig(value) {
 
   return {
     publicUrl: publicUrl.href,
+    allowOrderCreation: value.allowOrderCreation ?? false,
     publicOrigin: publicUrl.origin,
     publicHost: publicUrl.host,
     port: value.port,
     tokenFile: path.resolve(value.tokenFile),
     dataDir: path.resolve(value.dataDir),
-    sessionFiles,
+    [accountKey]: accountFiles,
     maxParallelExports,
     singleAccountDays,
     salesCache,
@@ -378,6 +384,8 @@ async function createHttpHandler({ config, token, runtime, maxRequestBytes = MAX
     tokenFile: config?.tokenFile,
     dataDir: config?.dataDir,
     sessionFiles: config?.sessionFiles,
+    credentialFiles: config?.credentialFiles,
+    allowOrderCreation: config?.allowOrderCreation,
     maxParallelExports: config?.maxParallelExports,
     ...(config?.poolScope ? { poolScope: config.poolScope } : {}),
   });
@@ -393,6 +401,7 @@ async function createHttpHandler({ config, token, runtime, maxRequestBytes = MAX
       auth: runtime.auth,
       jobs: runtime.jobs,
       remote: true,
+      allowOrderCreation: settings.allowOrderCreation,
       transformOutput: output => transformArtifactPaths(output, settings.publicUrl),
     }),
     {
@@ -476,6 +485,7 @@ async function startHttpServer({ env = process.env, bun = globalThis.Bun, runtim
     runtime = await createRuntime({
       rootDir: lock.dataDir,
       sessionFiles: config.sessionFiles,
+      credentialFiles: config.credentialFiles,
       maxParallelExports: config.maxParallelExports,
       singleAccountDays: config.singleAccountDays,
       salesCache: config.salesCache,

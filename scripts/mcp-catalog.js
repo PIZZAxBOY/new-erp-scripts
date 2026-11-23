@@ -3,6 +3,12 @@ const { z } = require('zod');
 const hiddenArgs = new Set(['username', 'password', 'token', 'output']);
 const registry = new Map([
   ['market_order_list', { name: 'market_order_list', description: '查询市场订单与订单原始字段', effect: 'read', script: 'market-order-list.js' }],
+  ['market_order_create', { name: 'market_order_create', description: '预览或创建红人市场订单，按 SKU 项目拆单',
+    effect: 'write', script: 'market-order-create.js',
+    keywords: ['创建订单', '下单', '创单', '红人', 'create order'],
+    examples: [{ operation: 'market_order_create', requestId: 'sample-order-001-preview',
+      params: { influencerCode: 'DEMO-CUSTOMER', skus: ['DEMO-SKU'], logistics: { JY: '4PX-LYT-R-QC' } } }],
+  }],
   ['catalog_list', { name: 'catalog_list', description: '查找商品分类与分类 ID', effect: 'read', script: 'catalog-list.js' }],
   ['category_summary', { name: 'category_summary', description: '按分类统计 SKU 记录行数，不是销量或排名；自动抓取全部分页，成本高', effect: 'read', script: 'category-summary.js', keywords: ['分类', '类目', '计数', '记录数', '行数', '销售记录', 'sku记录', 'category', 'count'] }],
   ['game_product_batch', { name: 'game_product_batch', description: '批量查询多个商品 SKU', effect: 'read', script: 'game-product-batch.js' }],
@@ -75,8 +81,9 @@ function entryFor(name) {
 }
 
 function metadata(entry) {
-  if (entry.api) return { schema: entry.schema, args: [] };
+  if (entry.schema) return { schema: entry.schema, args: [] };
   const implementation = require(`./${entry.script}`);
+  if (implementation.schema) return { schema: implementation.schema, args: [] };
   const args = implementation.args.filter((arg) => !hiddenArgs.has(arg.name) && !entry.omitArgs?.includes(arg.name));
   const shape = {};
   for (const arg of args) {
@@ -93,6 +100,7 @@ function metadata(entry) {
 
 function requirementsFor(entry, args) {
   const requirements = ['Requires a fresh saved personal ERP login. Business validators enforce required filters and valid values.'];
+  if (entry.effect === 'write') requirements.push('预览和正式提交分别使用稳定的 requestId。核对预览并获得用户授权后，以新的 requestId 和 dryRun=false 提交。查询 jobs.status 跟踪订单编号。提交结果不明确时先核对 ERP，避免重复下单。');
   if (entry.effect === 'export') requirements.push(entry.name === 'sales_volume_ranking'
     ? 'Requires a stable requestId (also for source=list). Poll jobs.status with the same jobId. Large JSON results become private artifacts; preview is truncated and must never be used for totals. Use jobs.read for complete stored rows, or jobs.sales_summary for monthly/yearly totals of a complete export SKU result (fetchAll=true). No new export or separate download authentication is needed for these helpers.'
     : 'Requires a stable requestId. Files are saved to a server-managed private artifact.');
@@ -144,6 +152,7 @@ function getOperation(name) {
       const options = schema.parse(params);
       if (entry.api) return import('../index.mjs').then((api) => api[entry.api](options));
       const implementation = require(`./${entry.script}`);
+      if (entry.effect === 'write') return implementation.main(options, hooks);
       if (entry.effect === 'export') {
         if (typeof hooks.outputPath !== 'string' || !hooks.outputPath.trim()) {
           throw new TypeError('Export requires a server-owned outputPath');

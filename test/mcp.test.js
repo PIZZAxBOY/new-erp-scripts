@@ -126,8 +126,8 @@ test('discovery covers every business capability and helpers without loading log
   const fetchMock = t.mock.method(global, 'fetch', async () => { throw new Error('unexpected business request'); });
   const client = await memoryClient(t);
   const discovered = payload(await client.callTool({ name: 'erp_discover', arguments: {} }));
-  assert.equal(discovered.operations.filter((operation) => !operation.name.includes('.')).length, 25);
-  assert.equal(discovered.operations.length, 34);
+  assert.equal(discovered.operations.filter((operation) => !operation.name.includes('.')).length, 26);
+  assert.equal(discovered.operations.length, 35);
   for (const operation of discovered.operations) {
     const description = payload(await client.callTool({ name: 'erp_discover', arguments: { operation: operation.name } }));
     assert.equal(description.name, operation.name);
@@ -355,4 +355,88 @@ test('real stdio client initializes and calls tools without non-protocol stdout'
     assert.match(result.content[0].text, /auth\.login/);
   } finally { await client.close(); }
   assert.equal(stderr, '');
+});
+
+test('MCP previews and creates grouped orders once, preserving the receipt on partial failure', async (t) => {
+  await isolate(t);
+  const baseUrl = 'https://orders.invalid';
+  let refreshes = 0;
+  const session = { baseUrl, username: 'synthetic-user', token: 'synthetic-token',
+    async getSession(rejected) {
+      if (rejected) refreshes += 1;
+      return { token: 'synthetic-token' };
+    },
+  };
+  const client = await memoryClient(t, { auth: { requireSession: async () => session }, waitMs: 5000 });
+  const submitted = [];
+  const productRows = [
+    { id: 11, sku: 'JY-PART', auction_site: 'JY' },
+    { id: 12, sku: 'HX00000A', auction_site: 'HX' },
+  ];
+  let failOnHx = false;
+  const fetchMock = t.mock.method(global, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).origin, baseUrl);
+    const query = new URL(url).searchParams;
+    const route = query.get('r');
+    const ok = data => Response.json({ code: 200, data });
+    const page = list => ok({ list, totalCount: list.length });
+    if (route === '/marketing/influencer-management/list') {
+      assert.equal(query.get('erp_code'), 'DEMO-CUSTOMER');
+      return page([{ id: 9, erp_code: 'DEMO-CUSTOMER', platform: 'TTK', country: 'US' }]);
+    }
+    if (route === '/products/game-product-list/index') return page(productRows.filter(row => row.sku === query.get('sku')));
+    if (route === '/products/product-basic/detail') return ok({ product_basic_info: { shipping_attribute: query.get('id') === '12' ? '14' : '1' } });
+    assert.equal(route, '/marketing/market-order/save-hot-create');
+    assert.equal(options.method, 'POST');
+    const body = JSON.parse(options.body);
+    submitted.push(body);
+    if (failOnHx && body.auction_site === 'HX') return Response.json({ code: 401, msg: '请登录' }, { status: 401 });
+    return ok(100 + submitted.length);
+  });
+  const operation = 'market_order_create';
+  const discovered = payload(await client.callTool({ name: 'erp_discover', arguments: { query: '创建订单' } }));
+  assert.deepEqual(discovered.operations.map(({ name, effect }) => [name, effect]), [[operation, 'write']]);
+  const params = { influencerCode: 'DEMO-CUSTOMER', skus: ['JY-PART', 'HX00000A', ' JY-PART '],
+    logistics: { JY: '4PX-LYT-R-QC' }, cpf: 'TEST-CPF' };
+  assert.equal(payload(await execute(client, operation, params)).error.code, 'REQUEST_ID_REQUIRED');
+  assert.equal(fetchMock.mock.callCount(), 0);
+  const preview = payload(await execute(client, operation, params, 'preview'));
+  assert.equal(preview.state, 'succeeded');
+  assert.equal(preview.result.data.dryRun, true);
+  assert.deepEqual(preview.result.data.orders.map(({ project, warehouse, logistic, hasBattery, items }) =>
+    [project, warehouse, logistic, hasBattery, items]), [
+    ['JY', 'ZS', '4PX-LYT-R-QC', false, [{ sku: 'JY-PART', quantity: 2 }]],
+    ['HX', 'HX', '4PX-LYT-RD', true, [{ sku: 'HX00000A', quantity: 1 }, { sku: 'HEE56V2', quantity: 1 }]],
+  ]);
+  assert.equal(submitted.length, 0);
+  const bad = payload(await execute(client, operation, { ...params, skus: [...params.skus, 'MISSING'], dryRun: false }, 'missing'));
+  assert.equal(bad.error.code, 'ORDER_PREPARATION_FAILED');
+  assert.equal(submitted.length, 0);
+
+  const write = { ...params, dryRun: false };
+  const [first, retry] = await Promise.all([
+    execute(client, operation, write, 'submit-1'), execute(client, operation, write, 'submit-1'),
+  ]).then(results => results.map(payload));
+  assert.equal(first.jobId, retry.jobId);
+  const saved = payload(await execute(client, 'jobs.status', { jobId: first.jobId }));
+  assert.deepEqual(saved.result.data.orderIds, ['101', '102']);
+  assert.equal(submitted.length, 2);
+  assert.equal(submitted[0].qty_string, '2');
+  assert.equal(submitted[0].cpf, 'TEST-CPF');
+  assert.equal(submitted[1].sku_string, 'HX00000A,HEE56V2');
+  assert.match(submitted[1].descript, /HX00\*1/);
+  const record = await fs.readFile(path.join(process.env.NEW_ERP_EXPORT_DIR, '.mcp-jobs', first.jobId, 'job.json'), 'utf8');
+  assert.doesNotMatch(record, /TEST-CPF|synthetic-token/);
+
+  failOnHx = true;
+  const failedCall = await execute(client, operation, write, 'submit-2');
+  const failed = payload(failedCall);
+  assert.equal(failedCall.isError, true);
+  assert.equal(failed.error.code, 'ORDER_RESULT_UNCERTAIN');
+  assert.deepEqual(failed.progress, { stage: 'submitting', project: 'HX',
+    orders: [{ project: 'JY', orderId: '103', logistic: '4PX-LYT-R-QC' }] });
+  const failedReplay = payload(await execute(client, operation, write, 'submit-2'));
+  assert.equal(failedReplay.jobId, failed.jobId);
+  assert.equal(submitted.length, 4);
+  assert.equal(refreshes, 0);
 });

@@ -358,3 +358,23 @@ test('private configuration, sessions, process lock, and Bun loopback binding ar
   await service.close();
   assert.equal(runtimeClosed, 1);
 });
+
+test('HTTP order submission requires explicit configuration while preview remains available', async (t) => {
+  for (const allowOrderCreation of [false, true]) {
+    await t.test(String(allowOrderCreation), async t => {
+      const harness = await createHarness(t);
+      const handler = await createHttpHandler({ config: { ...harness.config, allowOrderCreation }, token: TOKEN, runtime: harness.runtime });
+      t.after(() => handler.close());
+      const { client } = await connectClient(t, { handler });
+      const params = { influencerCode: 'DEMO-CUSTOMER', skus: ['DEMO-SKU'] };
+      const execute = (dryRun) => client.callTool({ name: 'erp_execute', arguments: {
+        operation: 'market_order_create', requestId: dryRun ? 'preview' : 'order', params: { ...params, dryRun },
+      } });
+      assert.equal(toolPayload(await execute(true)).state, 'running');
+      const submit = toolPayload(await execute(false));
+      if (allowOrderCreation) assert.equal(submit.state, 'running');
+      else assert.equal(submit.error.code, 'ORDER_CREATION_DISABLED');
+      assert.equal(harness.calls.starts, allowOrderCreation ? 2 : 1);
+    });
+  }
+});

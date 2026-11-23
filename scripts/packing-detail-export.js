@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { ArgumentError, CommandExecutionError, positiveInteger, redactSensitiveText, resolveToken, requestJson, requiredString } = require('./shared.js');
+const { ArgumentError, CommandExecutionError, positiveInteger, redactSensitiveText, resolveToken, requestJson, requiredString, erpFetch } = require('./shared.js');
 const { main: packingOrderList, args: listArgs, packingQuery, historyQuery, urlFor } = require('./packing-order-list.js');
 const { queryPages, selectionValue } = require('./query.js');
 
@@ -117,7 +117,7 @@ async function main(options = {}) {
   }
   if (String(task?.status) !== '3') throw new CommandExecutionError(`ERP packing export timed out after ${timeoutMs}ms`);
   await options.onProgress?.({ stage: 'download', boxes, taskId: String(task.id) });
-  const response = await fetch(urlFor('/settings/download-center/download-file', { id: task.id }), {
+  const response = await erpFetch(urlFor('/settings/download-center/download-file', { id: task.id }), {
     headers: { token }, redirect: 'error', signal: AbortSignal.timeout(120_000),
   });
   if (!response.ok || !/attachment/i.test(response.headers.get('content-disposition') || '')) {

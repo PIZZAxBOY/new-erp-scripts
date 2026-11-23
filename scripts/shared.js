@@ -117,7 +117,7 @@ function getBaseUrl() {
 }
 
 function withErpContext(context, operation) {
-  return erpContext.run({ baseUrl: normalizeBaseUrl(context.baseUrl), token: context.token }, operation);
+  return erpContext.run({ baseUrl: normalizeBaseUrl(context.baseUrl), token: context.token, getSession: context.getSession }, operation);
 }
 
 function resolveImageUrl(...values) {
@@ -158,8 +158,32 @@ function asNumberOrNull(value) {
   return Number.isFinite(number) ? number : null;
 }
 
+async function erpFetch(url, options, { json = false, retryAuth = true } = {}) {
+  const context = erpContext.getStore();
+  const headers = new Headers(options.headers);
+  if (!context?.getSession || !headers.has('token')) return fetch(url, options);
+  if (new URL(url).origin !== new URL(context.baseUrl).origin) throw new CommandExecutionError('ERP account request origin does not match.');
+  async function send(session) {
+    context.token = session.token;
+    headers.set('token', session.token);
+    return fetch(url, { ...options, headers });
+  }
+  const session = await context.getSession();
+  const response = await send(session);
+  if (!retryAuth) return response;
+  let rejected = response.status === 401;
+  if (!rejected && (json || /application\/json/i.test(response.headers.get('content-type') || ''))) {
+    const value = await response.clone().json().catch(() => null);
+    rejected = Number(value?.code) === 401 || /请登录/.test(String(value?.msg ?? ''));
+  }
+  if (!rejected) return response;
+  await response.body?.cancel();
+  if (options.signal?.aborted) throw options.signal.reason;
+  return send(await context.getSession(session.token));
+}
+
 async function requestJson(url, { method = 'GET', headers = {}, body = undefined,
-  label = 'new-erp request', timeoutMs = 120_000, signal } = {}) {
+  label = 'new-erp request', timeoutMs = 120_000, signal, retryAuth = true } = {}) {
   let response;
   let responseText;
   const baseUrl = getBaseUrl();
@@ -199,9 +223,10 @@ async function requestJson(url, { method = 'GET', headers = {}, body = undefined
       redirect: 'error',
       signal: controller?.signal ?? timeoutSignal,
     };
-    response = await fetch(url, options);
+    response = await erpFetch(url, options, { json: true, retryAuth });
     responseText = await response.text();
   } catch (error) {
+    if (error?.code === 'LOGIN_REQUIRED') throw error;
     const causeMessage = error?.cause?.message || error?.cause?.code || '';
     const message = [error?.message || String(error), causeMessage]
       .filter((item, index, items) => item && items.indexOf(item) === index)
@@ -380,4 +405,5 @@ module.exports = {
   resolveImageUrl,
   resolveToken,
   withErpContext,
+  erpFetch,
 };
