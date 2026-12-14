@@ -21,7 +21,9 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "check:package": "node test/check-package-privacy.js"
+    "check:package": "node test/check-package-privacy.js",
+    "check:policy": "node test/check-repo-policy.js",
+    "check": "npm test && npm run check:package && npm run check:policy"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
