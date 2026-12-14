@@ -14,6 +14,7 @@ const args = [
 ];
 
 async function main(options = {}) {
+  // Upstream /warehouse/packing-order/down-packing-detail rejects packingNo-only calls with "请选择项目", so all 4 history scope fields remain required.
   const query = { ...packingQuery(options), ...historyQuery(options) };
   const pollMs = positiveInteger(options.pollMs, 3000, 'pollMs');
   const timeoutMs = positiveInteger(options.timeoutMs, 20 * 60_000, 'timeoutMs');
