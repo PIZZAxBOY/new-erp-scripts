@@ -28,7 +28,7 @@ function exported(request, taskId = '1', factor = 1) {
 }
 
 async function fixture(t, config) {
-  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sales-data-'));
+  const rootDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sales-data-')));
   t.after(() => fs.rm(rootDir, { recursive: true, force: true }));
   const calls = [];
   const download = async request => { calls.push([request.start, request.end]); return exported(request, String(calls.length)); };
@@ -131,7 +131,7 @@ test('concurrent identical requests export once; quota never evicts; corruption 
 });
 
 test('symlink directory rejected; invalid config rejected', async t => {
-  const f = await fixture(t), external = await fs.mkdtemp(path.join(os.tmpdir(), 'external-sales-'));
+  const f = await fixture(t), external = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'external-sales-')));
   t.after(() => fs.rm(external, { recursive: true, force: true }));
   await fs.symlink(external, path.join(f.rootDir, '.sales-data'));
   await assert.rejects(f.storage.load(options('2024-01-01', '2024-01-31'), context, f.download), /Unsafe/);

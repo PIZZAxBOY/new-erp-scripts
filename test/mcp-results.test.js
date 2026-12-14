@@ -17,7 +17,7 @@ function rows(count = 40) {
 function record(query = params) { return { jobId: 'fixture', operation: 'sales_volume_ranking', params: query, updatedAt: '2026-01-01T00:00:00Z' }; }
 
 async function setup(t, value = rows()) {
-  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-results-'));
+  const rootDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-results-')));
   let calls = 0;
   const jobs = createJobs({ rootDir, getOperation: () => ({ effect: 'export', schema: z.record(z.string(), z.unknown()), invoke: () => { calls++; return value; } }) });
   t.after(async () => { await jobs.close(); await fs.rm(rootDir, { recursive: true, force: true }); });

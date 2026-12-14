@@ -16,7 +16,8 @@ test('package audit rejects private endpoints, user paths and literal credential
 
 test('package audit permits public documentation, reserved examples and credential variables', () => {
   const sample = ['https://registry.npmjs.org', 'https://github.com/example/project',
-    'https://your-erp.example.com', 'token: "your-token"', 'const token = process.env.NEW_ERP_TOKEN;',
+    'https://your-erp.example.com', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
+    'token: "your-token"', 'const token = process.env.NEW_ERP_TOKEN;',
     'const headers = { token };'].join('\n');
   assert.deepEqual(auditText('README.md', sample), []);
 });

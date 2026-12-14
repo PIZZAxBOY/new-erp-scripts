@@ -53,7 +53,7 @@ function makeRequest(pathname, { method = 'GET', token = TOKEN, origin = PUBLIC_
 }
 
 async function createHarness(t, options = {}) {
-  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'remote-mcp-http-'));
+  const rootDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'remote-mcp-http-')));
   const dataDir = path.join(rootDir, 'data');
   await fs.mkdir(dataDir, { mode: 0o700 });
   const config = configFor(dataDir, rootDir);
@@ -304,7 +304,7 @@ test('artifact paths are removed from MCP results and owned complete files downl
 });
 
 test('private configuration, sessions, process lock, and Bun loopback binding are enforced', async (t) => {
-  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'remote-mcp-config-'));
+  const rootDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'remote-mcp-config-')));
   t.after(async () => { await fs.rm(rootDir, { recursive: true, force: true }); });
   const dataDir = path.join(rootDir, 'data');
   const configFile = path.join(rootDir, 'config.json');

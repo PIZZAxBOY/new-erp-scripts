@@ -12,7 +12,7 @@ const options = { start: '2024-01-31 00:00:00', end: '2024-02-01 23:59:59', quer
 const csv = 'SKU,均值,小计,2024-01,2024-02\nA,2,4,1,3\nB,1,2,2,0\n';
 
 async function fixture(t, config) {
-  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-cache-'));
+  const rootDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-cache-')));
   t.after(() => fs.rm(rootDir, { recursive: true, force: true }));
   let clock = 100000, calls = 0;
   const create = () => createSalesCache({ rootDir, config, now: () => clock });

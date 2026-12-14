@@ -3,7 +3,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const publicHosts = new Set(['github.com', 'www.skills.sh', 'skills.sh', 'learn.chatgpt.com',
-  'registry.npmjs.org', 'npmjs.com', 'www.npmjs.com', 'docs.npmjs.com', 'modelcontextprotocol.io']);
+  'registry.npmjs.org', 'npmjs.com', 'www.npmjs.com', 'docs.npmjs.com', 'modelcontextprotocol.io',
+  'schemas.openxmlformats.org']);
 
 function auditText(filename, content) {
   const findings = [];

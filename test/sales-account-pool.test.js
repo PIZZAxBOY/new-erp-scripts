@@ -141,7 +141,7 @@ test('splits sku-platform and platform aggregates without collapsing identities'
 test('remote runtime globally ranks all segments, persists results, and reuses requestId', async t => {
   const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path');
   const { createRemoteRuntime } = require('../scripts/mcp-remote-runtime.js');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-pool-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-pool-')));
   const sessionFiles = Array.from({ length: 4 }, (_, i) => path.join(root, `${i}.json`));
   for (let i = 0; i < 4; i++) await fs.writeFile(sessionFiles[i], JSON.stringify({ version: 1,
     baseUrl: 'https://erp.example.com', token: `example-token-${i}`, username: `example-user-${i}`, userId: i + 1 }), { mode: 0o600 });
@@ -231,7 +231,7 @@ test('remote runtime globally ranks all segments, persists results, and reuses r
 test('remote runtime requires distinct, unexpired administrator sessions', async t => {
   const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path');
   const { createRemoteRuntime } = require('../scripts/mcp-remote-runtime.js');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-runtime-auth-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-runtime-auth-')));
   t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
   const writeSession = async (filename, values) => fs.writeFile(filename, JSON.stringify({
     version: 1,
