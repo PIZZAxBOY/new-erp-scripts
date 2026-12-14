@@ -135,3 +135,14 @@ test('sales export does not resubmit after an ambiguous submission error when a 
   await context(() => assert.rejects(api.salesVolumeExport({ ...dates, output: path.join(directory, 'sales.csv') }), /fixture failure/));
   assert.equal(submissions, 1);
 });
+
+test('optionalString rejects non-strings and whitespace-only values instead of silently dropping filters', () => {
+  const { optionalString } = require('../scripts/query.js');
+  assert.equal(optionalString(undefined, 'keyword'), '');
+  assert.equal(optionalString(null, 'keyword'), '');
+  assert.equal(optionalString('', 'keyword'), '');
+  assert.equal(optionalString('  SUP-1  ', 'supplierCode'), 'SUP-1');
+  for (const bad of [false, 0, 123, {}, [], '   ']) {
+    assert.throws(() => optionalString(bad, 'keyword'), /must/);
+  }
+});

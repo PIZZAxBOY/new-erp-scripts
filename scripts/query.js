@@ -28,6 +28,14 @@ function selectionValue(value, label) {
   return value;
 }
 
+function optionalString(value, label) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') throw new ArgumentError(`${label} must be a string`);
+  const text = value.trim();
+  if (!text) throw new ArgumentError(`${label} must not be whitespace-only`);
+  return text;
+}
+
 async function queryData(route, query, options = {}) {
   const token = await resolveToken(options);
   const url = new URL(`${getBaseUrl()}/index.php`);
@@ -103,4 +111,4 @@ async function queryList(route, query, options = {}, rowKey) {
     complete: first.page === 1 && rows.length === first.totalCount };
 }
 
-module.exports = { authArgs, listArgs, enumValue, selectionValue, queryData, queryList, queryPages, validatePage, checkDuplicateRows };
+module.exports = { authArgs, listArgs, enumValue, selectionValue, optionalString, queryData, queryList, queryPages, validatePage, checkDuplicateRows };

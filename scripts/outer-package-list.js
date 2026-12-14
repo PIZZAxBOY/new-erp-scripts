@@ -8,13 +8,24 @@ const args = [
   ...listArgs,
 ];
 
+function matchesOuterPackageSku(row, sku, flowStatus) {
+  const target = requiredString(sku, 'sku');
+  const flow = enumValue(flowStatus, '', ['1', '2', '3', '4', '5'], 'flowStatus');
+  if (!row || typeof row !== 'object') return false;
+  if (['1', '4'].includes(flow)) return typeof row.sku === 'string' && row.sku.trim() === target;
+  // Flows 2/3/5 target component makeup_sku only; never fall back to outer box row.sku when makeup_sku is blank.
+  if (typeof row.makeup_sku !== 'string' || !row.makeup_sku.trim()) return false;
+  return row.makeup_sku.split(/[\s,;/]+/).map((part) => part.trim()).filter(Boolean).includes(target);
+}
+
 async function main(options = {}) {
   const flow = enumValue(options.flowStatus, '', ['1', '2', '3', '4', '5'], 'flowStatus');
   const query = { flow_status: flow };
   if (options.sku) query[['1', '4'].includes(flow) ? 'sku' : 'makeup_sku'] = requiredString(options.sku, 'sku');
   if (options.project) query.auction_site = requiredString(options.project, 'project');
-  // Packaging rows can share a product ID; retain distinct versions/BOMs.
+  // Packaging rows can share a product ID and include disabled BOMs/multi-versions; do not auto-pick row 0.
+  // Note: pure_weight units here may differ from productDetail; do not sum across endpoints.
   return queryList('/products/outer-package-product/index', query, options, JSON.stringify);
 }
 
-module.exports = { main, args };
+module.exports = { main, args, matchesOuterPackageSku };

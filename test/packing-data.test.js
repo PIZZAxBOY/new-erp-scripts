@@ -133,3 +133,16 @@ test('packing data APIs retain versions, quantities and scope; pagination fails 
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('matchesOuterPackageSku matches exact sku/makeup_sku without box-sku fallback or prefix collisions', () => {
+  const { matchesOuterPackageSku } = require('../scripts/outer-package-list.js');
+  assert.equal(matchesOuterPackageSku({ sku: 'SKU-A', makeup_sku: '' }, 'SKU-A', '1'), true);
+  assert.equal(matchesOuterPackageSku({ sku: 'SKU-A-PLUS', makeup_sku: '' }, 'SKU-A', '1'), false);
+  // Flows 2/3/5 must never fall back to outer box sku when makeup_sku is blank.
+  assert.equal(matchesOuterPackageSku({ sku: 'SKU-A', makeup_sku: '' }, 'SKU-A', '2'), false);
+  assert.equal(matchesOuterPackageSku({ sku: 'SKU-A' }, 'SKU-A', '3'), false);
+  assert.equal(matchesOuterPackageSku({ sku: 'BOX-1', makeup_sku: 'SKU-A' }, 'SKU-A', '2'), true);
+  assert.equal(matchesOuterPackageSku({ sku: 'BOX-1', makeup_sku: 'SKU-A-PLUS' }, 'SKU-A', '2'), false);
+  assert.equal(matchesOuterPackageSku({ sku: 'BOX-MIX', makeup_sku: 'SKU-X, SKU-A; SKU-Y' }, 'SKU-A', '3'), true);
+  assert.equal(matchesOuterPackageSku({ sku: 'BOX-MIX', makeup_sku: 'SKU-X, SKU-A-1' }, 'SKU-A', '3'), false);
+});
