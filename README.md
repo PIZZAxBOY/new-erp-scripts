@@ -27,4 +27,4 @@ const detail = await productDetail({ asin: 'B012345678' });
 
 ## 远程部署
 
-个人主机部署 HTTPS 远程服务（`new-erp-mcp-http`）见 [远程 HTTP MCP 部署边界](docs/remote-mcp.md)。
+个人主机部署 HTTPS 远程服务（`new-erp-mcp-http`）见 [远程 HTTP MCP 部署与运维边界](docs/remote-mcp.md)。aster 在固定 Git 检出上原地更新，从已推送的 `main` 运行 `./ops/deploy-aster.sh`。

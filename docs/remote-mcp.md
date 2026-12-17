@@ -1,6 +1,43 @@
 # 远程 HTTP MCP 部署与运维边界
 
-`new-erp-mcp-http` 面向单所有者个人 SSH 主机，运行在 Bun（`Bun.serve`）上且固定绑定 `127.0.0.1`。具体字段边界和限流常数以 `scripts/mcp-http.js`、`scripts/sales-data-store.js`、`scripts/sales-export-cache.js` 为准；本文件仅记录仓外基础设施与运维约定。
+`new-erp-mcp-http` 面向单所有者个人 SSH 主机，运行在 Bun（`Bun.serve`）上且固定绑定 `127.0.0.1`。具体字段边界和限流常数以 `scripts/mcp-http.js`、`scripts/sales-data-store.js`、`scripts/sales-export-cache.js` 为准。
+
+## aster 滚动发布
+
+- 生产目录为 `~/apps/new-erp-mcp/repo/`，检出 GitHub `origin` 的 `main` 分支。`~/Library/LaunchAgents/com.aster.new-erp-mcp.plist` 从该目录运行 `scripts/mcp-http.js`，由 `KeepAlive` 拉起服务。
+- `~/apps/new-erp-mcp/private/` 保存 `server.json`、令牌、ERP 凭据和 `order-review.env`，`state/` 保存任务、数据及缓存，`logs/` 保存服务日志。这些目录都与 `repo/` 同级。发布只更新检出及其 `node_modules/`，旧版本包可以留在原处。
+- 在本地提交并推送 `main`，从仓库根目录运行 `./ops/deploy-aster.sh`。脚本核对本地 `HEAD` 与 GitHub `main` 一致，再通过 `ssh aster` 检查生产工作区、执行 `git fetch` 和 `git merge --ff-only`。如果生产分支无法快进、存在本地修改，或远端提交在发布期间发生变化，脚本会中止。
+- 首次用脚本安装依赖、依赖清单变更或安装记录缺失时，运行 `npm ci --omit=dev`。服务直接运行源码，无需构建。脚本通过 `launchctl kill SIGTERM` 让 Bun 释放运行锁，再等待新进程返回 `/healthz` 的 HTTP 200 和 `{"ok":true}`。即使新旧提交相同，也会重启并探测。输出包含新旧提交、服务 PID 和 Git 状态。
+- 如果 SSH 发布中断后遗留了 `~/apps/new-erp-mcp/.deploy.lock/`，先确认发布进程已经退出，再用 `rmdir` 清理空锁目录。
+
+### 回滚
+
+使用发布输出的 `Previous commit`。先在 `ssh aster` 中进入生产目录，确认 `git status --short` 无输出，再把 `main` 回退到该提交。`--keep` 会在重置与本地修改冲突时中止。
+
+```sh
+cd ~/apps/new-erp-mcp/repo
+git status --short
+previous_commit='填入 Previous commit 的 SHA'
+git reset --keep "$previous_commit"
+```
+
+如果回滚涉及 `package.json` 或 `package-lock.json`，先运行 `PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH" npm ci --omit=dev --no-audit --no-fund`。然后正常停止运行中的 LaunchAgent，让 `KeepAlive` 拉起回滚后的代码。
+
+```sh
+service="gui/$(id -u)/com.aster.new-erp-mcp"
+launchctl kill SIGTERM "$service"
+launchctl print "$service"
+```
+
+若服务当时未运行，可用 `launchctl kickstart "$service"` 启动。确认新 PID 后，从 `private/server.json` 读取 `publicUrl` 的主机和 `port`，填入下列命令。检查 HTTP 200 和 `{"ok":true}`，再确认回滚版本。
+
+```sh
+public_host='填入 publicUrl 的主机'
+port='填入 port'
+loopback=127.0.0.1
+curl --noproxy '*' -fsS -H "Host: $public_host" -w '\nHTTP %{http_code}\n' "http://$loopback:$port/healthz"
+git rev-parse HEAD
+```
 
 ## 信任模型与反向代理
 
