@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -301,6 +303,69 @@ test('artifact paths are removed from MCP results and owned complete files downl
   const statusCount = harness.calls.statuses.length;
   assert.equal((await harness.handler(makeRequest(`/artifacts/${FIRST_JOB}`, { token: null }))).status, 401);
   assert.equal(harness.calls.statuses.length, statusCount, 'missing bearer auth is rejected before job ownership lookup');
+});
+
+async function lockFixture(t) {
+  const dataDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'remote-mcp-lock-')));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  return { dataDir, lockDir: path.join(dataDir, '.remote-mcp.lock') };
+}
+
+test('remote MCP recovers after abrupt exit and admits only one concurrent restart', async t => {
+  const { dataDir } = await lockFixture(t);
+  const child = spawnSync(process.execPath, ['-e', `
+    require(process.argv[1]).acquireProcessLock(process.argv[2]).then(() => process.kill(process.pid, 'SIGKILL'));
+  `, require.resolve('../scripts/mcp-http.js'), dataDir], { timeout: 10000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr.toString());
+  const attempts = await Promise.allSettled(Array.from({ length: 8 }, () => acquireProcessLock(dataDir)));
+  const winners = attempts.filter(r => r.status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  await assert.rejects(acquireProcessLock(dataDir), /process lock already exists/);
+  await winners[0].value.release();
+  assert.deepEqual(await fs.readdir(dataDir), []);
+});
+
+test('remote MCP recovers a previous boot even when the PID was reused', async t => {
+  const { dataDir, lockDir } = await lockFixture(t);
+  const original = await acquireProcessLock(dataDir);
+  const [name] = await fs.readdir(lockDir);
+  const file = path.join(lockDir, name);
+  const owner = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.ok(owner.bootId);
+  await fs.writeFile(file, JSON.stringify({ ...owner, bootId: randomUUID() }));
+  const next = await acquireProcessLock(dataDir);
+  await original.release();
+  await assert.rejects(acquireProcessLock(dataDir), /process lock already exists/);
+  await next.release();
+});
+
+test('remote MCP preserves live, malformed and symlinked owners and reclaims dead legacy locks', async t => {
+  const { dataDir, lockDir } = await lockFixture(t);
+  await fs.mkdir(lockDir, { mode: 0o700 });
+  const file = path.join(lockDir, 'owner.json');
+  const pid = spawnSync(process.execPath, ['-e', '']).pid;
+  const dead = JSON.stringify({ pid, lockId: randomUUID() });
+  // An older process may still be between mkdir and the exclusive owner.json write.
+  await assert.rejects(acquireProcessLock(dataDir), /process lock already exists/);
+  assert.deepEqual(await fs.readdir(lockDir), []);
+  for (const text of ['{', '{}', JSON.stringify({ pid, lockId: 'invalid' }),
+    JSON.stringify({ pid: process.pid, lockId: randomUUID() })]) {
+    await fs.writeFile(file, text, { mode: 0o600 });
+    await assert.rejects(acquireProcessLock(dataDir), /process lock already exists/);
+    assert.equal(await fs.readFile(file, 'utf8'), text);
+  }
+  await fs.unlink(file);
+  await fs.writeFile(path.join(dataDir, 'other'), dead, { mode: 0o600 });
+  await fs.symlink('../other', file);
+  await assert.rejects(acquireProcessLock(dataDir), /process lock already exists/);
+  assert.equal(await fs.readlink(file), '../other');
+  await fs.unlink(file);
+  await fs.writeFile(file, dead, { mode: 0o600 });
+  await fs.writeFile(path.join(lockDir, 'unexpected'), '');
+  await assert.rejects(acquireProcessLock(dataDir), /process lock already exists/);
+  assert.equal(await fs.readFile(file, 'utf8'), dead);
+  await fs.unlink(path.join(lockDir, 'unexpected'));
+  await (await acquireProcessLock(dataDir)).release();
 });
 
 test('private configuration, sessions, process lock, and Bun loopback binding are enforced', async (t) => {
