@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 'use strict';
 
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
+const { alive } = require('./mcp-job-store.js');
 const { normalizeParallelExports } = require('./sales-account-pool.js');
 const { normalizeSingleAccountDays } = require('./sales-account-pool.js');
 const { normalizeCacheConfig } = require('./sales-export-cache.js');
@@ -141,18 +143,61 @@ async function ensurePrivateDirectory(directory) {
   return realPath;
 }
 
+function currentBootId() {
+  try {
+    const value = process.platform === 'darwin'
+      ? execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      : fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8');
+    const id = value.trim().toLowerCase();
+    if (UUID_PATTERN.test(id)) return id;
+  } catch { /* Fall back to checking the PID alone. */ }
+  return null;
+}
+
+async function reclaimStaleLock(lockDir, bootId) {
+  const stat = await fsp.lstat(lockDir);
+  if (!stat.isDirectory() || (stat.mode & 0o077)) return;
+  const entries = await fsp.readdir(lockDir);
+  if (entries.length !== 1) return;
+  const [name] = entries;
+  if (name !== 'owner.json' && !/^owner-[0-9a-f-]{36}\.json$/.test(name)) return;
+  const file = path.join(lockDir, name);
+  if (!(await fsp.lstat(file)).isFile()) return;
+  const owner = JSON.parse(readPrivateFile(file, 'lock owner', 1024).toString('utf8'));
+  if (!Number.isSafeInteger(owner.pid) || owner.pid < 1 || owner.pid > 0x7fffffff
+    || typeof owner.lockId !== 'string' || !UUID_PATTERN.test(owner.lockId)
+    || (owner.bootId != null && (typeof owner.bootId !== 'string' || !UUID_PATTERN.test(owner.bootId)))) return;
+  // Old releases wrote owner.json. New owners have unique paths so two
+  // concurrent reapers cannot unlink the winner's newly published record.
+  if (name !== 'owner.json' && name !== `owner-${owner.lockId}.json`) return;
+  const previousBoot = bootId && owner.bootId && owner.bootId !== bootId;
+  if (!previousBoot && alive(owner.pid)) return;
+  await fsp.unlink(file);
+  await fsp.rmdir(lockDir);
+  return true;
+}
+
 async function acquireProcessLock(directory) {
   const dataDir = await ensurePrivateDirectory(directory);
   const lockDir = path.join(dataDir, '.remote-mcp.lock');
-  const ownerFile = path.join(lockDir, 'owner.json');
   const lockId = crypto.randomUUID();
+  const bootId = currentBootId();
+  const name = `owner-${lockId}.json`;
+  const ownerFile = path.join(lockDir, name);
+  // mkdir also protects the interval before this or a legacy process writes
+  // its owner record. An empty directory is not proof that its owner died.
   try {
     await fsp.mkdir(lockDir, { mode: 0o700 });
-  } catch {
-    throw new Error('Remote MCP process lock already exists; verify the previous process before removing it.');
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const reclaimed = await reclaimStaleLock(lockDir, bootId).catch(() => false);
+    if (!reclaimed) throw new Error('Remote MCP process lock already exists; verify the previous process before removing it.');
+    await fsp.mkdir(lockDir, { mode: 0o700 });
   }
   try {
-    await fsp.writeFile(ownerFile, JSON.stringify({ pid: process.pid, lockId }), { flag: 'wx', mode: 0o600 });
+    await fsp.writeFile(ownerFile, JSON.stringify({ pid: process.pid, lockId, bootId }), { flag: 'wx', mode: 0o600 });
   } catch {
     await fsp.rmdir(lockDir).catch(() => {});
     throw new Error('Unable to establish the remote MCP process lock.');
@@ -165,10 +210,8 @@ async function acquireProcessLock(directory) {
       released = true;
       try {
         const dirStat = await fsp.lstat(lockDir);
-        const fileStat = await fsp.lstat(ownerFile);
-        if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || !fileStat.isFile() || fileStat.isSymbolicLink()
-          || (fileStat.mode & 0o077)) return;
-        const owner = JSON.parse(await fsp.readFile(ownerFile, 'utf8'));
+        if (!dirStat.isDirectory() || !(await fsp.lstat(ownerFile)).isFile()) return;
+        const owner = JSON.parse(readPrivateFile(ownerFile, 'lock owner', 1024).toString('utf8'));
         if (owner.pid !== process.pid || owner.lockId !== lockId) return;
         await fsp.unlink(ownerFile);
         await fsp.rmdir(lockDir);
