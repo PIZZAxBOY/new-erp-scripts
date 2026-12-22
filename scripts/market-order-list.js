@@ -27,7 +27,7 @@ async function main(options = {}) {
       throw new CommandExecutionError('ERP market order list returned a record without an id');
     }
     return String(row.id);
-  });
+  }, { allowIdenticalWithinPage: true });
 }
 
 module.exports = { main, args };

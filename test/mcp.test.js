@@ -9,7 +9,7 @@ const { getTokenFromArgs, getBaseUrl, withErpContext, requestJson } = require('.
 const root = path.resolve(__dirname, '..');
 
 async function isolate(t) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'erp-mcp-test-'));
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-mcp-test-')));
   const keys = ['NEW_ERP_SESSION_FILE', 'NEW_ERP_CONFIG', 'NEW_ERP_BASE_URL', 'NEW_ERP_TOKEN', 'NEW_ERP_USERNAME', 'NEW_ERP_PASSWORD', 'NEW_ERP_EXPORT_DIR', 'ORDER_REVIEW_WEBHOOK_URL'];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
@@ -355,6 +355,32 @@ test('real stdio client initializes and calls tools without non-protocol stdout'
     assert.match(result.content[0].text, /auth\.login/);
   } finally { await client.close(); }
   assert.equal(stderr, '');
+});
+
+test('remote market_order_list retains identical rows in a later page and the full stored result', async (t) => {
+  await isolate(t);
+  const session = { baseUrl: 'https://orders.invalid', username: 'demo', token: 'demo-token' };
+  const client = await memoryClient(t, { remote: true, auth: { requireSession: () => session }, waitMs: 5000 });
+  const rows = Array.from({ length: 201 }, (_, id) => ({ id: String(id), sku_qty: [{ sku: 'DEMO-SKU', qty: '2' }] }));
+  rows[151] = rows[150];
+  t.mock.method(global, 'fetch', async (url) => {
+    const query = new URL(url).searchParams;
+    assert.equal(query.get('r'), '/marketing/market-order/index');
+    assert.equal(query.get('order_status'), '');
+    const page = Number(query.get('page'));
+    const pageSize = Number(query.get('pageSize'));
+    return Response.json({ code: 200, data: { page, pageSize, totalCount: rows.length,
+      list: rows.slice((page - 1) * pageSize, page * pageSize) } });
+  });
+  const job = payload(await execute(client, 'market_order_list', { pageSize: 100, fetchAll: true, maxPages: 1000 }));
+  assert.equal(job.state, 'succeeded');
+  assert.equal(job.result.rowCount, rows.length);
+  assert.equal(job.result.fetchedCount, rows.length);
+  assert.equal(job.result.totalCount, rows.length);
+  assert.equal(job.result.complete, true);
+  const stored = payload(await execute(client, 'jobs.read', { jobId: job.jobId, offset: 149, limit: 4 }));
+  assert.equal(stored.storedRowCount, rows.length);
+  assert.deepEqual(stored.list, rows.slice(149, 153));
 });
 
 test('MCP previews and creates grouped orders once, preserving the receipt on partial failure', async (t) => {
