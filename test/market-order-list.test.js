@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const path = require('node:path');
 const { test } = require('node:test');
+const { queryList } = require('../scripts/query.js');
 
 test('market orders use the read-only ERP route and retain raw records and metadata', async (t) => {
   const { marketOrderList } = await import('new-erp-mcp');
@@ -22,8 +22,11 @@ test('market orders use the read-only ERP route and retain raw records and metad
     const pageSize = Number(query.get('pageSize'));
     const list = mode === 'empty' ? [] : rows.slice((page - 1) * pageSize, page * pageSize);
     if (mode === 'duplicate' && page > 1) list[0] = rows[0];
+    if (mode === 'overlap' && page > 1) list[0] = rows[1];
+    if (mode === 'identical' && page === 1) list[1] = Object.fromEntries(Object.entries(rows[0]).reverse());
+    if (mode === 'conflict' && page === 1) list[1] = { ...rows[0], sku_qty: [{ sku: 'DEMO-SKU', qty: '3' }] };
     if (mode === 'missing-id') list[0] = { sku_qty: [] };
-    const data = { page, pageSize, totalCount: mode === 'empty' ? 0 : mode === 'changed-total' && page > 1 ? 4 : 3,
+    const data = { page, pageSize, totalCount: mode === 'empty' ? 0 : mode === 'changed-total' && page === 1 ? 4 : 3,
       list: mode === 'short-page' ? [] : list, order_status_map: { 0: '示例状态' } };
     response.end(JSON.stringify({ code: 200, data }));
   });
@@ -62,6 +65,31 @@ test('market orders use the read-only ERP route and retain raw records and metad
     assert.equal(searched.source.query.order_status, '-1');
   });
 
+  await t.test('identical orders on one page retain both raw rows and ERP counts', async () => {
+    mode = 'identical';
+    const page = await marketOrderList(options);
+    assert.deepEqual(page.list, [rows[0], rows[0]]);
+    assert.equal(page.totalCount, 3);
+    assert.equal(page.fetchedCount, 2);
+    assert.equal(page.complete, false);
+    const all = await marketOrderList({ ...options, fetchAll: true });
+    assert.deepEqual(all.list, [rows[0], rows[0], rows[2]]);
+    assert.equal(all.totalCount, 3);
+    assert.equal(all.fetchedCount, 3);
+    assert.equal(all.complete, true);
+    mode = '';
+  });
+
+  await t.test('generic lists remain strict and nested order conflicts fail even on a single page', async () => {
+    mode = 'identical';
+    await assert.rejects(queryList('/other/list', {}, options), /duplicate/);
+    mode = 'conflict';
+    for (const fetchAll of [false, true]) {
+      await assert.rejects(marketOrderList({ ...options, fetchAll }), /conflicting/);
+    }
+    mode = '';
+  });
+
   await t.test('invalid input fails before any request', async () => {
     for (const input of [{ searchType: '7', searchValue: 'x' }, { searchType: '3' }, { searchValue: '' },
       { project: '' }, { status: 'bad' }, { transactionId: '' }, { pageSize: 101 },
@@ -74,7 +102,7 @@ test('market orders use the read-only ERP route and retain raw records and metad
 
   await t.test('pagination, missing IDs and permission failures are not empty results', async () => {
     await assert.rejects(marketOrderList({ ...options, fetchAll: true, maxPages: 1 }), /exceeding/);
-    for (const [scenario, error] of [['duplicate', /duplicate/], ['changed-total', /pagination|totalCount/],
+    for (const [scenario, error] of [['duplicate', /duplicate/], ['overlap', /duplicate/], ['changed-total', /totalCount changed/],
       ['short-page', /pagination/], ['missing-id', /without an id/], ['denied', /403|permission/]]) {
       mode = scenario;
       await assert.rejects(marketOrderList({ ...options, fetchAll: true }), error);

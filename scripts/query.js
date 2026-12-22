@@ -1,3 +1,4 @@
+const { isDeepStrictEqual } = require('node:util');
 const {
   ArgumentError, CommandExecutionError, getBaseUrl, resolveToken, positiveInteger, requestJson,
 } = require('./shared.js');
@@ -61,16 +62,28 @@ function validatePage(data, page, pageSize, route) {
   return count;
 }
 
-function checkDuplicateRows(rows, seen, label, rowKey = (row) =>
-  row.id === null || row.id === undefined || row.id === '' ? JSON.stringify(row) : String(row.id)) {
+function defaultRowKey(row) {
+  return row.id === null || row.id === undefined || row.id === '' ? JSON.stringify(row) : String(row.id);
+}
+
+function checkDuplicateRows(rows, seen, label, rowKey = defaultRowKey, { allowIdenticalWithinPage = false } = {}) {
+  // A repeat across requests can indicate pagination drift even when both rows are identical.
+  const onPage = allowIdenticalWithinPage ? new Map() : null;
   for (const row of rows) {
     const key = rowKey(row);
+    if (onPage?.has(key)) {
+      if (!isDeepStrictEqual(onPage.get(key), row)) {
+        throw new CommandExecutionError(`${label} returned conflicting duplicate records on the same page`);
+      }
+      continue;
+    }
     if (seen.has(key)) throw new CommandExecutionError(`${label} returned a duplicate record during pagination`);
     seen.add(key);
+    onPage?.set(key, row);
   }
 }
 
-async function* queryPages(route, query, options = {}, rowKey) {
+async function* queryPages(route, query, options = {}, rowKey, duplicatePolicy) {
   const page = positiveInteger(options.page, 1, 'page');
   const pageSize = positiveInteger(options.pageSize, 20, 'pageSize', 100);
   const maxPages = positiveInteger(options.maxPages, 100, 'maxPages', 1000);
@@ -92,7 +105,7 @@ async function* queryPages(route, query, options = {}, rowKey) {
         throw new ArgumentError(`${route} requires ${Math.ceil(total / pageSize)} pages, exceeding maxPages=${maxPages}`);
       }
     } else if (count !== total) throw new CommandExecutionError(`${route} totalCount changed during pagination`);
-    checkDuplicateRows(data.list, seen, route, rowKey);
+    checkDuplicateRows(data.list, seen, route, rowKey, duplicatePolicy);
     fetchedCount += data.list.length;
     yield { ...data, page: current, pageSize, totalCount: total, fetchedCount,
       complete: current * pageSize >= total, source: result.source };
@@ -100,10 +113,10 @@ async function* queryPages(route, query, options = {}, rowKey) {
   }
 }
 
-async function queryList(route, query, options = {}, rowKey) {
+async function queryList(route, query, options = {}, rowKey, duplicatePolicy) {
   let first;
   const rows = [];
-  for await (const result of queryPages(route, query, options, rowKey)) {
+  for await (const result of queryPages(route, query, options, rowKey, duplicatePolicy)) {
     first ??= result;
     rows.push(...result.list);
   }
