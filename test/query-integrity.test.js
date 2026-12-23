@@ -146,3 +146,90 @@ test('optionalString rejects non-strings and whitespace-only values instead of s
     assert.throws(() => optionalString(bad, 'keyword'), /must/);
   }
 });
+
+test('queryPages bounds reorder window, aborts on early exit, keeps defaults sequential and cancels queued waits', async (t) => {
+  const { queryList, queryPages } = require('../scripts/query.js');
+  const totalRows = 40;
+  const pageSize = 2;
+  let inflight = 0;
+  let maxInflight = 0;
+  let maxDispatchedPage = 0;
+  const abortedSignals = [];
+  let holdPage2 = null;
+  let holdPage3 = null;
+
+  t.mock.method(global, 'fetch', async (input, init) => {
+    const params = new URL(input).searchParams;
+    const page = Number(params.get('page'));
+    const size = Number(params.get('pageSize'));
+    maxDispatchedPage = Math.max(maxDispatchedPage, page);
+    inflight += 1;
+    maxInflight = Math.max(maxInflight, inflight);
+    try {
+      const wait = (gate) => new Promise((resolve, reject) => {
+        if (init?.signal?.aborted) { abortedSignals.push(page); reject(init.signal.reason || new Error('aborted')); return; }
+        const onAbort = () => { abortedSignals.push(page); reject(init.signal.reason || new Error('aborted')); };
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+        gate.promise.then(() => {
+          init?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+      if (page === 2 && holdPage2) await wait(holdPage2);
+      if (page === 3 && holdPage3) await wait(holdPage3);
+      if (init?.signal?.aborted) { abortedSignals.push(page); throw init.signal.reason || new Error('aborted'); }
+      const list = Array.from({ length: size }, (_, i) => ({ id: (page - 1) * size + i + 1 }));
+      return json({ page, pageSize: size, totalCount: totalRows, list });
+    } finally {
+      inflight -= 1;
+    }
+  });
+
+  await context(async () => {
+    // 1. Default queryList stays strictly sequential (concurrency = 1).
+    const sequential = await queryList('/generic/list', {}, { fetchAll: true, pageSize });
+    assert.equal(sequential.fetchedCount, totalRows);
+    assert.equal(maxInflight, 1);
+
+    // 2. Sliding-window backpressure stops dispatching past nextToYield + maxWindow - 1 (2 + 8 - 1 = 9)
+    // and early break aborts in-flight requests and releases the scan gate cleanly.
+    let releasePage2;
+    let releasePage3;
+    holdPage2 = { promise: new Promise((resolve) => { releasePage2 = resolve; }) };
+    holdPage3 = { promise: new Promise((resolve) => { releasePage3 = resolve; }) };
+    maxDispatchedPage = 0;
+    abortedSignals.length = 0;
+
+    const iterator = queryPages('/concurrent/list', {}, { fetchAll: true, pageSize, concurrency: 4 });
+    const first = await iterator.next();
+    assert.equal(first.value.page, 1);
+    assert.equal(maxDispatchedPage, 1);
+    const secondPromise = iterator.next();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(maxDispatchedPage, 9, `expected reorder window cap at page 9, got ${maxDispatchedPage}`);
+    releasePage2();
+    const second = await secondPromise;
+    assert.equal(second.value.page, 2);
+    await iterator.return();
+    assert.ok(abortedSignals.includes(3), 'expected in-flight page 3 to be aborted on early exit');
+    releasePage3();
+    holdPage2 = null;
+    holdPage3 = null;
+
+    // 3. Aborting a queued concurrent scan rejects immediately without touching ERP and leaves gate healthy.
+    let releaseActive;
+    holdPage2 = { promise: new Promise((resolve) => { releaseActive = resolve; }) };
+    const activeScan = queryList('/concurrent/list', {}, { fetchAll: true, pageSize, concurrency: 4 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const queuedAbort = new AbortController();
+    const queuedScan = queryList('/concurrent/list', {}, {
+      fetchAll: true, pageSize, concurrency: 4, signal: queuedAbort.signal,
+    });
+    queuedAbort.abort(new Error('caller cancelled queued scan'));
+    await assert.rejects(queuedScan, /caller cancelled queued scan/);
+    holdPage2 = null;
+    releaseActive();
+    const finished = await activeScan;
+    assert.equal(finished.fetchedCount, totalRows);
+  });
+});

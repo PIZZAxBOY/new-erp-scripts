@@ -117,7 +117,16 @@ function getBaseUrl() {
 }
 
 function withErpContext(context, operation) {
-  return erpContext.run({ baseUrl: normalizeBaseUrl(context.baseUrl), token: context.token, getSession: context.getSession }, operation);
+  return erpContext.run({
+    baseUrl: normalizeBaseUrl(context.baseUrl),
+    token: context.token,
+    getSession: context.getSession,
+    signal: context.signal,
+  }, operation);
+}
+
+function getErpSignal() {
+  return erpContext.getStore()?.signal;
 }
 
 function resolveImageUrl(...values) {
@@ -169,6 +178,7 @@ async function erpFetch(url, options, { json = false, retryAuth = true } = {}) {
     return fetch(url, { ...options, headers });
   }
   const session = await context.getSession();
+  if (options.signal?.aborted) throw options.signal.reason;
   const response = await send(session);
   if (!retryAuth) return response;
   let rejected = response.status === 401;
@@ -201,14 +211,26 @@ async function requestJson(url, { method = 'GET', headers = {}, body = undefined
     secrets.push(credentials?.username, credentials?.password, credentials?.token);
   } catch {}
   const safe = (text) => redactSensitiveText(text, secrets);
+  const contextSignal = erpContext.getStore()?.signal;
+  const externalSignals = [signal, contextSignal].filter((item, index, list) => item && list.indexOf(item) === index);
   const timeoutSignal = AbortSignal.timeout(timeout);
-  const controller = signal ? new AbortController() : null;
-  const abortExternal = () => controller.abort(signal.reason);
-  const abortTimeout = () => controller.abort(timeoutSignal.reason);
-  if (signal) {
-    signal.addEventListener('abort', abortExternal, { once: true });
-    timeoutSignal.addEventListener('abort', abortTimeout, { once: true });
-    if (signal.aborted) abortExternal();
+  const controller = externalSignals.length ? new AbortController() : null;
+  const listeners = [];
+  if (controller) {
+    const bind = (source) => {
+      const onAbort = () => controller.abort(source.reason);
+      if (source.aborted) {
+        onAbort();
+        return;
+      }
+      source.addEventListener('abort', onAbort, { once: true });
+      listeners.push([source, onAbort]);
+    };
+    for (const source of externalSignals) {
+      if (controller.signal.aborted) break;
+      bind(source);
+    }
+    if (!controller.signal.aborted) bind(timeoutSignal);
   }
   try {
     const options = {
@@ -233,8 +255,7 @@ async function requestJson(url, { method = 'GET', headers = {}, body = undefined
       .join(': ');
     throw new CommandExecutionError(safe(`${label} failed: ${message}`));
   } finally {
-    signal?.removeEventListener('abort', abortExternal);
-    timeoutSignal.removeEventListener('abort', abortTimeout);
+    for (const [source, onAbort] of listeners) source.removeEventListener('abort', onAbort);
   }
 
   let json;
@@ -395,6 +416,7 @@ module.exports = {
   expandCatalogIds,
   fetchCatalogRows,
   getBaseUrl,
+  getErpSignal,
   getTokenFromArgs,
   loginToken,
   normalizeBaseUrl,

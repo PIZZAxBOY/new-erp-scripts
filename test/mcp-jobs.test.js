@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const { z } = require('zod');
 const { createJobs } = require('../scripts/mcp-jobs.js');
 const { ownerOf, canonical, digest } = require('../scripts/mcp-job-store.js');
-const { getBaseUrl, getTokenFromArgs, AuthRequiredError } = require('../scripts/shared.js');
+const { getBaseUrl, getErpSignal, getTokenFromArgs, AuthRequiredError } = require('../scripts/shared.js');
 
 const session = { baseUrl: 'https://fake.invalid', userId: 7, username: 'fixture-user', token: 'fixture-private-token' };
 const other = { ...session, userId: 8, username: 'another-fixture', token: 'another-private-token' };
@@ -359,4 +359,31 @@ test('independent OS processes atomically admit one stable export request', asyn
   const [a, b] = await Promise.all([run(), run()]);
   assert.equal(a.jobId, b.jobId);
   assert.equal(await fs.readFile(path.join(rootDir, 'invocations'), 'utf8'), 'one\n');
+});
+
+test('jobs.close aborts the erpContext signal for active jobs without blocking shutdown', async t => {
+  const started = deferred();
+  const aborted = deferred();
+  let observedSignal;
+  const { jobs } = await setup(t, {
+    read: {
+      effect: 'read',
+      schema: empty,
+      invoke: () => new Promise((resolve, reject) => {
+        observedSignal = getErpSignal();
+        started.resolve();
+        observedSignal.addEventListener('abort', () => {
+          aborted.resolve(observedSignal.reason);
+          reject(observedSignal.reason);
+        }, { once: true });
+      }),
+    },
+  }, { waitMs: 0 });
+  const receipt = await jobs.start('read', {}, session);
+  await started.promise;
+  assert.equal(observedSignal.aborted, false);
+  await jobs.close();
+  assert.equal(observedSignal.aborted, true);
+  assert.equal((await aborted.promise).code, 'JOB_INTERRUPTED');
+  assert.equal((await jobs.status(receipt.jobId, session)).state, 'interrupted');
 });
