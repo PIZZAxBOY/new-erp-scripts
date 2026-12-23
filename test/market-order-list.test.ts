@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, test } from 'bun:test';
 
 import { queryList } from '../src/query.ts';
@@ -25,6 +27,8 @@ describe('market orders use the read-only ERP route and retain raw records and m
   let mode = '';
   let server: http.Server;
   let previous: string | undefined;
+  let previousSession: string | undefined;
+  let previousConfig: string | undefined;
   const options = { token: 'test-token', pageSize: 2 };
 
   beforeAll(async () => {
@@ -58,12 +62,20 @@ describe('market orders use the read-only ERP route and retain raw records and m
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as AddressInfo;
     previous = process.env.NEW_ERP_BASE_URL;
+    previousSession = process.env.NEW_ERP_SESSION_FILE;
+    previousConfig = process.env.NEW_ERP_CONFIG;
     process.env.NEW_ERP_BASE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.NEW_ERP_SESSION_FILE = path.join(os.tmpdir(), 'erp-market-order-list-missing-session.json');
+    process.env.NEW_ERP_CONFIG = path.join(os.tmpdir(), 'erp-market-order-list-missing-config.json');
   });
 
   afterAll(async () => {
     if (previous === undefined) delete process.env.NEW_ERP_BASE_URL;
     else process.env.NEW_ERP_BASE_URL = previous;
+    if (previousSession === undefined) delete process.env.NEW_ERP_SESSION_FILE;
+    else process.env.NEW_ERP_SESSION_FILE = previousSession;
+    if (previousConfig === undefined) delete process.env.NEW_ERP_CONFIG;
+    else process.env.NEW_ERP_CONFIG = previousConfig;
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
@@ -207,6 +219,8 @@ describe('market orders fetch pages concurrently in order, tolerate slow pages, 
   const requestedPages: number[] = [];
   let server: http.Server;
   let previous: string | undefined;
+  let previousSession: string | undefined;
+  let previousConfig: string | undefined;
   const baseOptions = { token: 'test-token', pageSize: 10 };
 
   beforeAll(async () => {
@@ -266,12 +280,20 @@ describe('market orders fetch pages concurrently in order, tolerate slow pages, 
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as AddressInfo;
     previous = process.env.NEW_ERP_BASE_URL;
+    previousSession = process.env.NEW_ERP_SESSION_FILE;
+    previousConfig = process.env.NEW_ERP_CONFIG;
     process.env.NEW_ERP_BASE_URL = `http://127.0.0.1:${address.port}`;
+    process.env.NEW_ERP_SESSION_FILE = path.join(os.tmpdir(), 'erp-market-order-list-missing-session.json');
+    process.env.NEW_ERP_CONFIG = path.join(os.tmpdir(), 'erp-market-order-list-missing-config.json');
   });
 
   afterAll(async () => {
     if (previous === undefined) delete process.env.NEW_ERP_BASE_URL;
     else process.env.NEW_ERP_BASE_URL = previous;
+    if (previousSession === undefined) delete process.env.NEW_ERP_SESSION_FILE;
+    else process.env.NEW_ERP_SESSION_FILE = previousSession;
+    if (previousConfig === undefined) delete process.env.NEW_ERP_CONFIG;
+    else process.env.NEW_ERP_CONFIG = previousConfig;
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
@@ -332,20 +354,25 @@ describe('market orders fetch pages concurrently in order, tolerate slow pages, 
     let releasePage2!: () => void;
     page2Gate = { promise: new Promise<void>((resolve) => { releasePage2 = resolve; }) };
     mode = 'stall-page-2';
+    let active: Promise<Awaited<ReturnType<typeof marketOrderList>>> | null = null;
+    let queued: Array<Promise<Awaited<ReturnType<typeof marketOrderList>>>> = [];
     try {
-      const active = marketOrderList({ ...baseOptions, fetchAll: true });
+      active = marketOrderList({ ...baseOptions, fetchAll: true });
       while (inflight === 0) await new Promise((resolve) => setTimeout(resolve, 5));
-      const queued = Array.from({ length: 3 }, () => marketOrderList({ ...baseOptions, fetchAll: true }));
+      queued = Array.from({ length: 3 }, () => marketOrderList({ ...baseOptions, fetchAll: true }));
       await assert.rejects(marketOrderList({ ...baseOptions, fetchAll: true }), /Too many concurrent full-pagination/);
       page2Gate = null;
       mode = 'normal';
       releasePage2();
       const settled = await Promise.all([active, ...queued]);
+      active = null;
+      queued = [];
       assert.ok(settled.every((result) => result.fetchedCount === 100));
     } finally {
       page2Gate = null;
       mode = 'normal';
       releasePage2();
+      if (active || queued.length) await Promise.allSettled([active, ...queued].filter(Boolean));
     }
   });
 });

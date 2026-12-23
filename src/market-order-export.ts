@@ -193,7 +193,7 @@ export interface MarketOrderExportResult {
   mergeCells: boolean;
   output?: string;
   bytes?: number;
-  file?: Buffer;
+  file?: Uint8Array;
 }
 
 function normalizeFieldName(value: unknown, label: string): string {

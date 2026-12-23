@@ -31,7 +31,7 @@
     "test": "bun test",
     "check:package": "bun test/check-package-privacy.ts",
     "check:policy": "bun test/check-repo-policy.ts",
-    "check": "bun run typecheck && bun run build && bun test && bun run check:package && bun run check:policy"
+    "check": "bun run build && bun run typecheck && bun test && bun run check:package && bun run check:policy"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",

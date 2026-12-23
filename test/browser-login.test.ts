@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http, { type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'bun:test';
@@ -9,6 +9,21 @@ import { runBrowserLogin, type RunBrowserLoginOptions } from '../src/login-brows
 import { readSession, saveSession } from '../src/local-session.ts';
 
 type Cleanup = () => void | Promise<void>;
+
+function assertListenerClosed(url: string): Promise<void> {
+  const { hostname, port } = new URL(url);
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: hostname, port: Number(port) });
+    socket.once('connect', () => {
+      socket.destroy();
+      reject(new Error(`Expected listener at ${url} to be closed`));
+    });
+    socket.once('error', () => {
+      socket.destroy();
+      resolve();
+    });
+  });
+}
 
 async function withCleanup(fn: (after: (cb: Cleanup) => void) => Promise<void> | void): Promise<void> {
   const cleanups: Cleanup[] = [];
@@ -135,7 +150,7 @@ test('browser login configures URL, account and password in one page without sec
     assert.ok(!content.includes(password));
     assert.ok(!content.includes(token));
   }
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
 }));
 
 test('browser login rejects forged requests and escapes editable defaults without ERP calls', () => withCleanup(async (after) => {
@@ -204,7 +219,7 @@ test('failed browser authentication preserves the old session and allows a clean
   assert.equal(second.status, 200);
   assert.equal((await login.done).loggedIn, true);
   assert.equal(readSession()?.token, 'new-token');
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
 }));
 
 test('canceling a pending browser login aborts ERP work and prevents a late session write', () => withCleanup(async (after) => {
@@ -227,7 +242,7 @@ test('canceling a pending browser login aborts ERP work and prevents a late sess
   pending.end(JSON.stringify({ code: 200, data: { token: 'too-late-token' } }));
   await submitting.catch(() => {});
   assert.equal(readSession(), null);
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
 }));
 
 test('browser login expiry closes its listener without changing the session', () => withCleanup(async (after) => {
@@ -235,7 +250,7 @@ test('browser login expiry closes its listener without changing the session', ()
   const login = await start(after, { timeoutMs: 100 });
   await assert.rejects(login.done, /过期/);
   assert.equal(readSession(), null);
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
 }));
 
 test('browser login reports storage failure without leaking credentials or leaving its listener open', () => withCleanup(async (after) => {
@@ -254,6 +269,6 @@ test('browser login reports storage failure without leaking credentials or leavi
   assert.ok(!html.includes('fixture-password'));
   assert.ok(!html.includes('unsaved-private-token'));
   await assert.rejects(login.done, /保存/);
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
   assert.equal((await fs.stat(sessionDir)).isDirectory(), true);
 }));

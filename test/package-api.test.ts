@@ -56,7 +56,8 @@ interface TextContentBlock {
 test('package retains the stable JavaScript API exports', async () => {
   assert.equal(EXPECTED_EXPORTS.length, 27);
   assert.deepEqual(Object.keys(srcApi).sort(), EXPECTED_EXPORTS);
-  const api = await import('new-erp-mcp');
+  const packageSpecifier: string = 'new-erp-mcp';
+  const api = (await import(packageSpecifier)) as typeof srcApi;
   assert.deepEqual(Object.keys(api).sort(), EXPECTED_EXPORTS);
   assert.equal(typeof api.erpClient.loginToken, 'function');
   assert.equal(typeof api.erpClient.requestJson, 'function');
@@ -121,6 +122,34 @@ test('packed package exposes stdio and HTTP MCP launchers and serves two tools w
     );
     assert.equal(imported.status, 0, imported.stderr);
     assert.deepEqual(JSON.parse(imported.stdout), Object.keys(srcApi).sort());
+
+    const consumerFile = path.join(directory, 'consumer.ts');
+    const consumerConfig = path.join(directory, 'tsconfig.json');
+    await fs.writeFile(
+      consumerFile,
+      [
+        "import { erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking } from 'new-erp-mcp';",
+        'export const checks = [erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking];',
+      ].join('\n'),
+    );
+    await fs.writeFile(
+      consumerConfig,
+      JSON.stringify({
+        compilerOptions: {
+          noEmit: true,
+          strict: true,
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          skipLibCheck: false,
+          types: [],
+        },
+        files: ['consumer.ts'],
+      }),
+    );
+    const tscBin = path.join(root, 'node_modules', '.bin', 'tsc');
+    const typed = spawnSync(tscBin, ['-p', consumerConfig], { cwd: directory, encoding: 'utf8' });
+    assert.equal(typed.status, 0, `${typed.stdout}\n${typed.stderr}`);
 
     const manifest = JSON.parse(await fs.readFile(path.join(packageRoot, 'package.json'), 'utf8')) as PackageManifest;
     assert.deepEqual(manifest.bin, {

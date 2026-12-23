@@ -71,7 +71,7 @@ export interface DownloadSalesCsvOptions {
 
 export interface DownloadSalesCsvResult {
   taskId: string | number;
-  file: Buffer;
+  file: Uint8Array;
   fileIdentity: string | null;
 }
 
@@ -187,7 +187,7 @@ export function serializeSalesCsv(
   rows: SalesRowLike[] | undefined,
   aggregate: string,
   periods: string[],
-): Buffer {
+): Uint8Array {
   if (!Array.isArray(rows) || !Array.isArray(periods)) {
     throw new CommandExecutionError('sales export merge did not produce rows');
   }

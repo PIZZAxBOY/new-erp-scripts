@@ -32,7 +32,7 @@ export interface PackingExportResult {
   taskId: string;
   query: PackingOrderQuery;
   boxes: number;
-  file?: Buffer | null;
+  file?: Uint8Array | null;
   output?: string | null;
   bytes?: number;
   [key: string]: unknown;

@@ -77,7 +77,7 @@ export interface PoolDownloadOptions {
 export interface PoolDownloadResult {
   taskId: string | number;
   taskIds?: string[];
-  file?: Buffer;
+  file?: Uint8Array;
   fileIdentity?: string | null;
   rows?: SalesRowLike[];
   parts?: number;

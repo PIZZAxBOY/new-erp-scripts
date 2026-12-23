@@ -55,7 +55,7 @@ export interface ExportOuterPackagesOptions {
 
 export interface ExportWorkbookResult {
   taskId: string;
-  file: Buffer;
+  file: Uint8Array;
 }
 
 interface DownloadCenterTaskRow {

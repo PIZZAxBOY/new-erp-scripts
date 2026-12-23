@@ -1,13 +1,28 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'bun:test';
 import { createAuth } from '../src/mcp-auth.ts';
 
 type Cleanup = () => void | Promise<void>;
+
+function assertListenerClosed(url: string): Promise<void> {
+  const { hostname, port } = new URL(url);
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: hostname, port: Number(port) });
+    socket.once('connect', () => {
+      socket.destroy();
+      reject(new Error(`Expected listener at ${url} to be closed`));
+    });
+    socket.once('error', () => {
+      socket.destroy();
+      resolve();
+    });
+  });
+}
 
 async function withCleanup(fn: (after: (cb: Cleanup) => void) => Promise<void> | void): Promise<void> {
   const cleanups: Cleanup[] = [];
@@ -101,7 +116,7 @@ test('MCP starts a private login page immediately and reuses one pending attempt
     assert.ok(!JSON.stringify(output).includes(token));
   }
   assert.equal((await auth.logout()).loggedIn, false);
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
 }));
 
 test('damaged saved state does not block the browser form, and logout closes it', () => withCleanup(async (after) => {
@@ -115,6 +130,6 @@ test('damaged saved state does not block the browser form, and logout closes it'
   const login = await auth.login();
   assert.equal((await fetch(login.url)).status, 200);
   assert.equal((await auth.logout()).loggedIn, false);
-  await assert.rejects(fetch(login.url));
+  await assertListenerClosed(login.url);
   await assert.rejects(fs.access(sessionFile), { code: 'ENOENT' });
 }));

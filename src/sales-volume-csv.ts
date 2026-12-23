@@ -59,7 +59,7 @@ function number(value: string | null | undefined, required: boolean, row: number
 }
 
 export function parseSalesCsv(
-  file: Uint8Array | Buffer,
+  file: Uint8Array,
   { aggregateBy = 'sku', expectedPeriods }: ParseSalesCsvOptions = {},
 ): SalesCsvRow[] {
   let csv: string;
