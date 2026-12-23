@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const { z } = require('zod');
 const { createJobs } = require('../scripts/mcp-jobs.js');
 const { ownerOf, canonical, digest } = require('../scripts/mcp-job-store.js');
-const { getBaseUrl, getErpSignal, getTokenFromArgs, AuthRequiredError } = require('../scripts/shared.js');
+const { erpFetch, getBaseUrl, getErpSignal, getTokenFromArgs, AuthRequiredError } = require('../scripts/shared.js');
 
 const session = { baseUrl: 'https://fake.invalid', userId: 7, username: 'fixture-user', token: 'fixture-private-token' };
 const other = { ...session, userId: 8, username: 'another-fixture', token: 'another-private-token' };
@@ -361,22 +361,35 @@ test('independent OS processes atomically admit one stable export request', asyn
   assert.equal(await fs.readFile(path.join(rootDir, 'invocations'), 'utf8'), 'one\n');
 });
 
-test('jobs.close aborts the erpContext signal for active jobs without blocking shutdown', async t => {
+test('jobs.close aborts the erpContext signal for active jobs and direct erpFetch downloads without blocking shutdown', async t => {
   const started = deferred();
   const aborted = deferred();
   let observedSignal;
+  let wroteFile = false;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => new Promise((resolve, reject) => {
+    observedSignal = init.signal;
+    started.resolve();
+    const onAbort = () => {
+      aborted.resolve(init.signal.reason);
+      reject(init.signal.reason);
+    };
+    if (init.signal.aborted) { onAbort(); return; }
+    init.signal.addEventListener('abort', onAbort, { once: true });
+  }));
   const { jobs } = await setup(t, {
     read: {
       effect: 'read',
       schema: empty,
-      invoke: () => new Promise((resolve, reject) => {
-        observedSignal = getErpSignal();
-        started.resolve();
-        observedSignal.addEventListener('abort', () => {
-          aborted.resolve(observedSignal.reason);
-          reject(observedSignal.reason);
-        }, { once: true });
-      }),
+      invoke: async () => {
+        assert.ok(getErpSignal());
+        await erpFetch(`${session.baseUrl}/index.php?r=/download`, {
+          headers: { token: session.token },
+          redirect: 'error',
+          signal: AbortSignal.timeout(60_000),
+        });
+        wroteFile = true;
+        return { ok: true };
+      },
     },
   }, { waitMs: 0 });
   const receipt = await jobs.start('read', {}, session);
@@ -385,5 +398,6 @@ test('jobs.close aborts the erpContext signal for active jobs without blocking s
   await jobs.close();
   assert.equal(observedSignal.aborted, true);
   assert.equal((await aborted.promise).code, 'JOB_INTERRUPTED');
+  assert.equal(wroteFile, false);
   assert.equal((await jobs.status(receipt.jobId, session)).state, 'interrupted');
 });

@@ -203,3 +203,67 @@ test('HTTP MCP authenticates from passwords and runs queries and job helpers wit
   assert.equal(job.state, 'succeeded', JSON.stringify(job));
   assert.equal((await execute('jobs.status', { jobId: job.jobId })).state, 'succeeded');
 });
+
+test('erpFetch composes erpContext signal for direct downloads and aborts 401 retries without killing shared login', async t => {
+  const { runtime } = await fixture(t, 1);
+  let logins = 0;
+  let downloadCalls = 0;
+  let releaseSecondLogin;
+  const secondLoginStarted = new Promise(resolve => { releaseSecondLogin = resolve; });
+  let finishSecondLogin;
+  const secondLoginGate = new Promise(resolve => { finishSecondLogin = resolve; });
+
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const route = new URL(input).searchParams.get('r');
+    if (route === '/user/check-login') {
+      logins += 1;
+      if (logins === 2) {
+        releaseSecondLogin();
+        await secondLoginGate;
+      }
+      return json({ code: 200, data: { token: `example-token-${logins}`, user_id: 7 } });
+    }
+    if (route === '/local-download') {
+      return new Promise((resolve, reject) => {
+        if (init.signal.aborted) { reject(init.signal.reason); return; }
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+    }
+    downloadCalls += 1;
+    if (new Headers(init.headers).get('token') === 'example-token-1') {
+      return new Response('', { status: 401 });
+    }
+    return new Response('ok-after-refresh');
+  });
+
+  // 1. Local direct erpFetch (no getSession) still aborts when erpContext signal aborts.
+  const localAbort = new AbortController();
+  const localPending = withErpContext({ baseUrl, token: 'local-token', signal: localAbort.signal }, () => erpFetch(
+    `${baseUrl}/index.php?r=/local-download`,
+    { headers: { token: 'local-token' }, redirect: 'error', signal: AbortSignal.timeout(60_000) },
+  ));
+  localAbort.abort(Object.assign(new Error('local job stopped'), { code: 'JOB_INTERRUPTED' }));
+  await assert.rejects(localPending, { code: 'JOB_INTERRUPTED' });
+
+  // 2. Remote direct erpFetch encountering 401 aborts immediately while refresh is pending
+  //    without issuing a retry, while a sibling non-aborted call still finishes the shared login.
+  const session = await runtime.auth.requireSession();
+  const abortedJob = new AbortController();
+  const cancelledDownload = withErpContext({ ...session, signal: abortedJob.signal }, () => erpFetch(
+    `${baseUrl}/index.php?r=/remote-download`,
+    { headers: { token: session.token }, redirect: 'error', signal: AbortSignal.timeout(60_000) },
+  ));
+  const siblingDownload = withErpContext(session, () => erpFetch(
+    `${baseUrl}/index.php?r=/remote-download`,
+    { headers: { token: session.token }, redirect: 'error', signal: AbortSignal.timeout(60_000) },
+  ));
+  await secondLoginStarted;
+  abortedJob.abort(Object.assign(new Error('remote job stopped'), { code: 'JOB_INTERRUPTED' }));
+  await assert.rejects(cancelledDownload, { code: 'JOB_INTERRUPTED' });
+  finishSecondLogin();
+  const siblingResponse = await siblingDownload;
+  assert.equal(await siblingResponse.text(), 'ok-after-refresh');
+  assert.equal(logins, 2);
+  // 2 initial 401 calls + 1 retry for siblingDownload only (cancelledDownload must not retry).
+  assert.equal(downloadCalls, 3);
+});
