@@ -1,29 +1,37 @@
 {
   "name": "new-erp-mcp",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "description": "Local MCP server and JavaScript API for querying new-erp",
+  "type": "module",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
   },
-  "exports": "./index.mjs",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    }
+  },
   "bin": {
-    "new-erp-mcp": "scripts/mcp.js",
-    "new-erp-mcp-http": "scripts/mcp-http.js"
+    "new-erp-mcp": "dist/mcp.js",
+    "new-erp-mcp-http": "dist/mcp-http.js"
   },
   "files": [
-    "index.mjs",
-    "scripts/",
+    "dist/",
     "docs/"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/*.test.js",
-    "check:package": "node test/check-package-privacy.js",
-    "check:policy": "node test/check-repo-policy.js",
-    "check": "npm test && npm run check:package && npm run check:policy"
+    "build": "bun ops/build.ts",
+    "prepack": "bun ops/build.ts",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test",
+    "check:package": "bun test/check-package-privacy.ts",
+    "check:policy": "bun test/check-repo-policy.ts",
+    "check": "bun run typecheck && bun run build && bun test && bun run check:package && bun run check:policy"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
@@ -31,6 +39,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "^2.4.0"
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/bun": "^1.3.10",
+    "typescript": "^5.9.3"
   }
 }
