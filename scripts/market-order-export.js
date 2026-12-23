@@ -449,7 +449,7 @@ async function main(options = {}) {
     redirect: 'error',
     signal: downloadSignal,
   });
-  if (!response.ok || !/attachment/i.test(response.headers.get('content-disposition') || '')) {
+  if (response.status !== 200 || !/attachment/i.test(response.headers.get('content-disposition') || '')) {
     await response.body?.cancel().catch(() => {});
     throw new CommandExecutionError(`ERP market order export download failed: HTTP ${response.status}`);
   }

@@ -272,6 +272,11 @@ test('marketOrderExport submits, polls, pins task ID, reports progress and downl
         res.end('<html>not-xlsx</html>');
         return;
       }
+      if (mode === 'http-206') {
+        res.writeHead(206, { 'content-disposition': 'attachment; filename=orders.xlsx' });
+        res.end('PKpartial');
+        return;
+      }
       if (mode === 'http-500') {
         res.writeHead(500, { 'content-disposition': 'attachment; filename=orders.xlsx' });
         res.end('PKerror');
@@ -422,6 +427,7 @@ test('marketOrderExport submits, polls, pins task ID, reports progress and downl
 
     for (const [badMode, pattern] of [
       ['bad-disposition', /download failed/],
+      ['http-206', /download failed: HTTP 206/],
       ['http-500', /download failed: HTTP 500/],
       ['not-xlsx', /not an XLSX/],
     ]) {
