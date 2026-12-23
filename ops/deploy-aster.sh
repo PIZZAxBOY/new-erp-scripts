@@ -75,12 +75,12 @@ read -r port host <<<"$endpoint"
 git merge --ff-only --no-autostash --no-overwrite-ignore "$target"
 printf 'Previous commit: %s\nDeployed checkout: %s\n' "$old" "$(git rev-parse HEAD)"
 
-inputs=$(git rev-parse HEAD:package.json HEAD:package-lock.json)
+inputs=$(git rev-parse HEAD:package.json HEAD:bun.lock)
 stamp=node_modules/.deploy-inputs
 if [[ -f $stamp && $(cat "$stamp") == "$inputs" ]]; then
   echo 'Production dependencies are current.'
 else
-  npm ci --omit=dev --no-audit --no-fund
+  "$bun" install --production --frozen-lockfile
   printf '%s\n' "$inputs" > "$stamp"
 fi
 

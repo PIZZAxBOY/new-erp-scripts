@@ -23,7 +23,7 @@ const products = await gameProductList({ sku: 'DEMO-SKU-001' });
 const detail = await productDetail({ asin: 'B012345678' });
 ```
 
-直连 API 通过 `NEW_ERP_BASE_URL`（或 `NEW_ERP_CONFIG` JSON 的 `baseUrl`）与 `token` / `NEW_ERP_TOKEN` / `NEW_ERP_USERNAME` + `NEW_ERP_PASSWORD` 认证。导出列表与参数定义见 `index.mjs` 和 `scripts/mcp-catalog.js`。
+直连 API 通过 `NEW_ERP_BASE_URL`（或 `NEW_ERP_CONFIG` JSON 的 `baseUrl`）与 `token` / `NEW_ERP_TOKEN` / `NEW_ERP_USERNAME` + `NEW_ERP_PASSWORD` 认证。导出列表与参数定义见 `src/index.ts` 和 `src/mcp-catalog.ts`（npm 包自带 `dist/index.d.ts` 类型声明）。
 
 ## 远程部署
 

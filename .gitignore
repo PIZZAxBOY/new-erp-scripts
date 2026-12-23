@@ -6,6 +6,7 @@ config.json
 .DS_Store
 .venv/
 node_modules/
+dist/
 
 # Local credentials and generated exports
 *.pem
