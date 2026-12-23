@@ -49,7 +49,7 @@ function createCredentialAccounts({ credentialFiles }) {
       if (Date.now() < retryAfter) throw authError();
       pending = (async () => {
         try {
-          const loggedIn = await withErpContext({ baseUrl: credentials.baseUrl }, () => loginToken({
+          const loggedIn = await withErpContext({ baseUrl: credentials.baseUrl, signal: null }, () => loginToken({
             username: credentials.username, password: credentials.password, signal: controller.signal,
           }));
           const next = { baseUrl: credentials.baseUrl, ...loggedIn, getSession };

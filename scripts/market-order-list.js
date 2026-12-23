@@ -10,6 +10,8 @@ const args = [
   ...listArgs,
 ];
 
+const DEFAULT_CONCURRENCY = 4;
+
 async function main(options = {}) {
   const status = String(options.status ?? '');
   if (status !== '' && !/^-?\d+$/.test(status)) {
@@ -22,7 +24,8 @@ async function main(options = {}) {
   }
   if (options.project !== undefined) query.auction_site = selectionValue(options.project, 'project');
   if (options.transactionId !== undefined) query.transaction_id = requiredString(options.transactionId, 'transactionId');
-  return queryList('/marketing/market-order/index', query, options, (row) => {
+  const concurrency = options.concurrency === undefined ? DEFAULT_CONCURRENCY : options.concurrency;
+  return queryList('/marketing/market-order/index', query, { ...options, concurrency }, (row) => {
     if (row.id === undefined || row.id === null || String(row.id).trim() === '') {
       throw new CommandExecutionError('ERP market order list returned a record without an id');
     }

@@ -359,28 +359,64 @@ test('real stdio client initializes and calls tools without non-protocol stdout'
 
 test('remote market_order_list retains identical rows in a later page and the full stored result', async (t) => {
   await isolate(t);
-  const session = { baseUrl: 'https://orders.invalid', username: 'demo', token: 'demo-token' };
+  let refreshes = 0;
+  let currentToken = 'demo-token-1';
+  let pendingRefresh = null;
+  const session = {
+    baseUrl: 'https://orders.invalid',
+    username: 'demo',
+    token: currentToken,
+    async getSession(rejectedToken) {
+      if (rejectedToken !== undefined && currentToken !== rejectedToken) return { token: currentToken };
+      if (rejectedToken === undefined) return { token: currentToken };
+      if (!pendingRefresh) {
+        pendingRefresh = (async () => {
+          refreshes += 1;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          currentToken = `demo-token-${refreshes + 1}`;
+          return { token: currentToken };
+        })().finally(() => { pendingRefresh = null; });
+      }
+      return pendingRefresh;
+    },
+  };
   const client = await memoryClient(t, { remote: true, auth: { requireSession: () => session }, waitMs: 5000 });
-  const rows = Array.from({ length: 201 }, (_, id) => ({ id: String(id), sku_qty: [{ sku: 'DEMO-SKU', qty: '2' }] }));
-  rows[151] = rows[150];
-  t.mock.method(global, 'fetch', async (url) => {
+  const rows = Array.from({ length: 501 }, (_, id) => ({ id: String(id), sku_qty: [{ sku: 'DEMO-SKU', qty: '2' }] }));
+  rows[451] = rows[450];
+  let maxInflight = 0;
+  let inflight = 0;
+  t.mock.method(global, 'fetch', async (url, init) => {
     const query = new URL(url).searchParams;
     assert.equal(query.get('r'), '/marketing/market-order/index');
     assert.equal(query.get('order_status'), '');
     const page = Number(query.get('page'));
     const pageSize = Number(query.get('pageSize'));
-    return Response.json({ code: 200, data: { page, pageSize, totalCount: rows.length,
-      list: rows.slice((page - 1) * pageSize, page * pageSize) } });
+    inflight += 1;
+    maxInflight = Math.max(maxInflight, inflight);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, page === 1 ? 2 : (7 - page) * 5));
+      if (page >= 2 && new Headers(init.headers).get('token') === 'demo-token-1') {
+        return Response.json({ code: 401, msg: '请登录' });
+      }
+      return Response.json({ code: 200, data: { page, pageSize, totalCount: rows.length,
+        list: rows.slice((page - 1) * pageSize, page * pageSize) } });
+    } finally {
+      inflight -= 1;
+    }
   });
+  const rejectedConcurrency = await execute(client, 'market_order_list', { pageSize: 100, fetchAll: true, concurrency: 2 });
+  assert.equal(rejectedConcurrency.isError, true);
   const job = payload(await execute(client, 'market_order_list', { pageSize: 100, fetchAll: true, maxPages: 1000 }));
   assert.equal(job.state, 'succeeded');
+  assert.equal(refreshes, 1, 'concurrent 401 responses should share a single session renewal');
+  assert.ok(maxInflight >= 2 && maxInflight <= 4, `expected bounded concurrent fetches, got maxInflight=${maxInflight}`);
   assert.equal(job.result.rowCount, rows.length);
   assert.equal(job.result.fetchedCount, rows.length);
   assert.equal(job.result.totalCount, rows.length);
   assert.equal(job.result.complete, true);
-  const stored = payload(await execute(client, 'jobs.read', { jobId: job.jobId, offset: 149, limit: 4 }));
+  const stored = payload(await execute(client, 'jobs.read', { jobId: job.jobId, offset: 449, limit: 4 }));
   assert.equal(stored.storedRowCount, rows.length);
-  assert.deepEqual(stored.list, rows.slice(149, 153));
+  assert.deepEqual(stored.list, rows.slice(449, 453));
 });
 
 test('MCP previews and creates grouped orders once, preserving the receipt on partial failure', async (t) => {

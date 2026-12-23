@@ -142,7 +142,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
       if (!active()) return;
       const dir = store.jobDir(entry.record.jobId);
       const outputPath = path.join(dir, entry.record.operation === 'sales_volume_export' ? 'export.csv' : 'export.xlsx');
-      const result = await withErpContext(session, async () => {
+      const result = await withErpContext({ ...session, signal: entry.signal }, async () => {
         const value = await definition.invoke(structuredClone(params), {
           outputPath,
           onProgress: async progress => {
@@ -220,7 +220,13 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
     const now = new Date().toISOString();
     const record = { jobId, operation, state: 'queued', createdAt: now, updatedAt: now, owner, ...(definition.effect !== 'write' ? { params: parsed } : {}), fingerprint, process: { pid: process.pid, instance } };
     if (operation === 'packing_detail_export' && parsed.taskId) record.checkpoint = { taskId: parsed.taskId };
-    const entry = { record, writes: Promise.resolve() };
+    const controller = new AbortController();
+    const entry = {
+      record,
+      writes: Promise.resolve(),
+      signal: controller.signal,
+      abort: () => controller.abort(failure('JOB_INTERRUPTED', 'The local worker stopped.')),
+    };
     await fs.mkdir(store.jobDir(jobId), { mode: 0o700 });
     await persist(entry);
     if (claim) {
@@ -264,6 +270,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
     const record = await owned(jobId, session);
     const entry = local.get(jobId);
     if (record.state === 'queued' && entry?.record.state === 'queued') {
+      entry.abort?.();
       entry.record.state = 'cancelled';
       entry.record.updatedAt = new Date().toISOString();
       await persist(entry);
@@ -278,6 +285,7 @@ function createJobs({ rootDir, getOperation, waitMs = 750 } = {}) {
     await Promise.allSettled([...admissions]);
     for (const entry of local.values()) {
       if (!ACTIVE.has(entry.record.state)) continue;
+      entry.abort?.();
       entry.record.state = 'interrupted';
       entry.record.updatedAt = new Date().toISOString();
       entry.record.error = { code: 'PROCESS_INTERRUPTED', message: 'The local worker stopped. ERP work was not cancelled.' };

@@ -117,7 +117,37 @@ function getBaseUrl() {
 }
 
 function withErpContext(context, operation) {
-  return erpContext.run({ baseUrl: normalizeBaseUrl(context.baseUrl), token: context.token, getSession: context.getSession }, operation);
+  const signal = context.signal === undefined ? erpContext.getStore()?.signal : (context.signal || undefined);
+  return erpContext.run({
+    baseUrl: normalizeBaseUrl(context.baseUrl),
+    token: context.token,
+    getSession: context.getSession,
+    signal,
+  }, operation);
+}
+
+function getErpSignal() {
+  return erpContext.getStore()?.signal;
+}
+
+function combineSignals(...signals) {
+  const unique = signals.filter((item, index, list) => item && list.indexOf(item) === index);
+  if (unique.length === 0) return undefined;
+  if (unique.length === 1) return unique[0];
+  return AbortSignal.any(unique);
+}
+
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
 }
 
 function resolveImageUrl(...values) {
@@ -158,17 +188,21 @@ function asNumberOrNull(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-async function erpFetch(url, options, { json = false, retryAuth = true } = {}) {
+async function erpFetch(url, options = {}, { json = false, retryAuth = true } = {}) {
   const context = erpContext.getStore();
+  const signal = combineSignals(options.signal, context?.signal);
+  const fetchOptions = signal === options.signal ? options : { ...options, signal };
   const headers = new Headers(options.headers);
-  if (!context?.getSession || !headers.has('token')) return fetch(url, options);
+  if (signal?.aborted) throw signal.reason;
+  if (!context?.getSession || !headers.has('token')) return fetch(url, fetchOptions);
   if (new URL(url).origin !== new URL(context.baseUrl).origin) throw new CommandExecutionError('ERP account request origin does not match.');
   async function send(session) {
     context.token = session.token;
     headers.set('token', session.token);
-    return fetch(url, { ...options, headers });
+    return fetch(url, { ...fetchOptions, headers });
   }
-  const session = await context.getSession();
+  const session = await awaitWithSignal(context.getSession(), signal);
+  if (signal?.aborted) throw signal.reason;
   const response = await send(session);
   if (!retryAuth) return response;
   let rejected = response.status === 401;
@@ -176,10 +210,18 @@ async function erpFetch(url, options, { json = false, retryAuth = true } = {}) {
     const value = await response.clone().json().catch(() => null);
     rejected = Number(value?.code) === 401 || /请登录/.test(String(value?.msg ?? ''));
   }
-  if (!rejected) return response;
-  await response.body?.cancel();
-  if (options.signal?.aborted) throw options.signal.reason;
-  return send(await context.getSession(session.token));
+  if (!rejected) {
+    if (signal?.aborted) {
+      await response.body?.cancel().catch(() => {});
+      throw signal.reason;
+    }
+    return response;
+  }
+  await response.body?.cancel().catch(() => {});
+  if (signal?.aborted) throw signal.reason;
+  const renewed = await awaitWithSignal(context.getSession(session.token), signal);
+  if (signal?.aborted) throw signal.reason;
+  return send(renewed);
 }
 
 async function requestJson(url, { method = 'GET', headers = {}, body = undefined,
@@ -201,15 +243,7 @@ async function requestJson(url, { method = 'GET', headers = {}, body = undefined
     secrets.push(credentials?.username, credentials?.password, credentials?.token);
   } catch {}
   const safe = (text) => redactSensitiveText(text, secrets);
-  const timeoutSignal = AbortSignal.timeout(timeout);
-  const controller = signal ? new AbortController() : null;
-  const abortExternal = () => controller.abort(signal.reason);
-  const abortTimeout = () => controller.abort(timeoutSignal.reason);
-  if (signal) {
-    signal.addEventListener('abort', abortExternal, { once: true });
-    timeoutSignal.addEventListener('abort', abortTimeout, { once: true });
-    if (signal.aborted) abortExternal();
-  }
+  const requestSignal = combineSignals(signal, erpContext.getStore()?.signal, AbortSignal.timeout(timeout));
   try {
     const options = {
       method,
@@ -221,7 +255,7 @@ async function requestJson(url, { method = 'GET', headers = {}, body = undefined
       },
       body,
       redirect: 'error',
-      signal: controller?.signal ?? timeoutSignal,
+      signal: requestSignal,
     };
     response = await erpFetch(url, options, { json: true, retryAuth });
     responseText = await response.text();
@@ -232,9 +266,6 @@ async function requestJson(url, { method = 'GET', headers = {}, body = undefined
       .filter((item, index, items) => item && items.indexOf(item) === index)
       .join(': ');
     throw new CommandExecutionError(safe(`${label} failed: ${message}`));
-  } finally {
-    signal?.removeEventListener('abort', abortExternal);
-    timeoutSignal.removeEventListener('abort', abortTimeout);
   }
 
   let json;
@@ -395,6 +426,7 @@ module.exports = {
   expandCatalogIds,
   fetchCatalogRows,
   getBaseUrl,
+  getErpSignal,
   getTokenFromArgs,
   loginToken,
   normalizeBaseUrl,
