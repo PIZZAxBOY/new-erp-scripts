@@ -126,8 +126,8 @@ test('discovery covers every business capability and helpers without loading log
   const fetchMock = t.mock.method(global, 'fetch', async () => { throw new Error('unexpected business request'); });
   const client = await memoryClient(t);
   const discovered = payload(await client.callTool({ name: 'erp_discover', arguments: {} }));
-  assert.equal(discovered.operations.filter((operation) => !operation.name.includes('.')).length, 26);
-  assert.equal(discovered.operations.length, 35);
+  assert.equal(discovered.operations.filter((operation) => !operation.name.includes('.')).length, 27);
+  assert.equal(discovered.operations.length, 36);
   for (const operation of discovered.operations) {
     const description = payload(await client.callTool({ name: 'erp_discover', arguments: { operation: operation.name } }));
     assert.equal(description.name, operation.name);
@@ -517,4 +517,71 @@ test('MCP previews and creates grouped orders once, preserving the receipt on pa
   assert.equal(submitted.length, 4);
   assert.deepEqual(notifications, ['101 待审核', '102 待审核', '103 待审核']);
   assert.equal(refreshes, 0);
+});
+
+test('MCP market_order_export saves private XLSX artifact, deduplicates requestId and surfaces EXPORT_BUSY', async (t) => {
+  await isolate(t);
+  saveSession({ baseUrl: 'https://orders.invalid', username: 'demo', token: 'demo-token', expireTime: 4102444800 });
+  let submitted = null;
+  let busy = false;
+  let submitCount = 0;
+  t.mock.method(global, 'fetch', async (input, init) => {
+    const url = new URL(input);
+    const route = url.searchParams.get('r');
+    if (route === '/settings/download-center/index') {
+      if (!submitted) return Response.json({ code: 200, data: { list: [] } });
+      return Response.json({
+        code: 200,
+        data: {
+          list: [{
+            id: '777',
+            route_url: 'marketing/market-order/export',
+            start_date: '2026-12-23 00:00:00',
+            end_date: '2026-12-23 23:59:59',
+            extension: 'xlsx',
+            field_selects: [...submitted.export_field_basic, ...submitted.export_field_product_info].join(','),
+            add_condition: JSON.stringify({ ...submitted, type: 1 }),
+            status: '3',
+          }],
+        },
+      });
+    }
+    if (route === '/marketing/market-order/export') {
+      submitCount += 1;
+      if (busy) return Response.json({ code: 200, data: { msg: '已存在下载任务，请勿重复操作' } });
+      submitted = JSON.parse(init.body);
+      return Response.json({ code: 200, data: { msg: '添加下载任务成功，请稍后到下载中心查看' } });
+    }
+    assert.equal(route, '/settings/download-center/download-file');
+    assert.equal(url.searchParams.get('id'), '777');
+    return new Response('PK-mcp-market-orders', {
+      headers: { 'content-disposition': 'attachment; filename=market-orders.xlsx' },
+    });
+  });
+
+  const client = await memoryClient(t, { waitMs: 5000 });
+  const params = {
+    startDate: '2026-12-23',
+    endDate: '2026-12-23',
+    mergeCells: false,
+    fields: ['id', 'transaction_id', 'sku_str'],
+  };
+  const missingReqId = await execute(client, 'market_order_export', params);
+  assert.equal(missingReqId.isError, true);
+
+  const job = payload(await execute(client, 'market_order_export', params, 'market-export-001'));
+  assert.equal(job.state, 'succeeded');
+  assert.equal(job.result.taskId, '777');
+  assert.equal(job.result.artifact.mediaType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  assert.equal(await fs.readFile(job.result.artifact.path, 'utf8'), 'PK-mcp-market-orders');
+  assert.equal((await fs.stat(job.result.artifact.path)).mode & 0o777, 0o600);
+
+  const replay = payload(await execute(client, 'market_order_export', params, 'market-export-001'));
+  assert.equal(replay.jobId, job.jobId);
+  assert.equal(submitCount, 1);
+
+  busy = true;
+  const busyJob = payload(await execute(client, 'market_order_export', params, 'market-export-002'));
+  assert.equal(busyJob.state, 'failed');
+  assert.match(busyJob.error.message, /running market order export/);
 });

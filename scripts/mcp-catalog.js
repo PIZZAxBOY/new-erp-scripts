@@ -3,6 +3,26 @@ const { z } = require('zod');
 const hiddenArgs = new Set(['username', 'password', 'token', 'output']);
 const registry = new Map([
   ['market_order_list', { name: 'market_order_list', description: '查询市场订单与订单原始字段', effect: 'read', script: 'market-order-list.js' }],
+  ['market_order_export', {
+    name: 'market_order_export',
+    description: '异步导出市场订单（测评订单）XLSX；时间范围必填，支持字段分组与单元格合并控制',
+    effect: 'export',
+    script: 'market-order-export.js',
+    keywords: ['市场订单', '测评订单', '订单', '导出', 'xlsx', 'export', 'market', 'order'],
+    examples: [{
+      description: '按导入时间导出 DEMO 项目市场订单 XLSX（不合并单元格）',
+      operation: 'market_order_export',
+      requestId: 'market-order-export-2026-12-23',
+      params: {
+        timeType: 'input_date',
+        startDate: '2026-12-23',
+        endDate: '2026-12-23',
+        project: 'DEMO',
+        mergeCells: false,
+        fields: ['id', 'transaction_id', 'auction_site', 'order_status', 'sku_str', 'qty_str', 'track_number'],
+      },
+    }],
+  }],
   ['market_order_create', { name: 'market_order_create', description: '预览或创建红人市场订单，按 SKU 项目拆单',
     effect: 'write', script: 'market-order-create.js',
     keywords: ['创建订单', '下单', '创单', '红人', 'create order'],
@@ -118,6 +138,7 @@ function requirementsFor(entry, args) {
   if (entry.name === 'export_game_products') requirements.push('fields accepts nonempty unique ERP field names; the three defaults are examples, not an allowlist.');
   const scope = {
     market_order_list: '保留 ERP 原始行及顺序，同页同 ID 且所有字段相同的行也会保留。totalCount 和 fetchedCount 按行计数，统计订单数时需按 ID 去重。同 ID 内容冲突或跨页重复时查询失败。',
+    market_order_export: 'startDate 与 endDate 必填，纯日期自动补为当日 00:00:00 与 23:59:59；timeType 可选 created_at（下单时间，默认）或 input_date（导入时间）。mergeCells 默认 true（合并单元格，对应 ERP is_merge="0"），设为 false 不合并（is_merge="1"）。fields 可传已知字段名数组（自动归入对应分组），或按 basic/product_info/receinfo/seller_info/transaction_info/warehouse_info 六个分组传对象以支持自定义 ERP 字段。若 ERP 提示已存在导出任务则抛出 EXPORT_BUSY，不复用旧任务。',
     category_summary: '仅统计各分类 SKU 销售记录行数，不累计销售件数，也不是 SKU 销量排名。无论 pageSize 多小都会读取全部匹配分页（默认每页 100 条、最多 100 页）；没有 Top N 或单页模式。仅在明确需要分类记录计数时使用；查询销量、热销或前 N 名请直接用 sales_volume_ranking，不要先运行此工具。',
     sales_volume_ranking: '销量/热销/Top N 首选此工具，不需要先查 category_summary。startDate/endDate 必填；默认 productTypeCate="5"（顶级物料），显式 "6" 查询二级物料，显式 "" 查询全部类型。默认 source=export：只提交一次异步导出，等待下载完整 CSV 后排序；Top N（N<=100）用 page=1、pageSize=N、fetchAll=false 截取结果，不减少上游导出量。fetchAll=true 返回全部排名，指定 sku 时精确过滤并返回全部匹配结果。长时间范围不要先调用列表接口；异步导出仍可能排队或失败，最长等待约20分钟，CSV上限64MiB，不能保证耗时。可显式 source=list 使用旧列表模式：单页仅支持销量降序，其他排序或 sku 查询需完整分页，maxPages 仅限制 list。MCP 用稳定 requestId 提交并轮询同一 jobId，勿反复创建任务。不猜测缺失销量、未知 CSV 表头或 mean 口径。',
     sales_volume_export: '需要 CSV 文件时使用，会创建 ERP 异步导出任务，不是低成本 Top N 查询；快速销量排名请用 sales_volume_ranking。此工具没有 productTypeCate 参数，不继承销量排名默认顶级物料的筛选。远程 HTTP 会把导出结果合并成按月快照；同一筛选下被已有月份覆盖的范围直接读磁盘，只导出缺口。账号池启用后，超过 singleAccountDays 的缺口仍按月分段。单段原文件保持 ERP GBK CSV，合并结果为 UTF-8。任一段失败不返回部分文件。',
@@ -159,7 +180,7 @@ function getOperation(name) {
           throw new TypeError('Export requires a server-owned outputPath');
         }
         options.output = hooks.outputPath;
-        if (['packing_detail_export', 'sales_volume_ranking'].includes(entry.name)) options.onProgress = hooks.onProgress;
+        if (['packing_detail_export', 'sales_volume_ranking', 'market_order_export'].includes(entry.name)) options.onProgress = hooks.onProgress;
       }
       return implementation[entry.method || (entry.effect === 'stream' ? 'pages' : 'main')](options);
     },
