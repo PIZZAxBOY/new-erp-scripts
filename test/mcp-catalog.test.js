@@ -34,14 +34,20 @@ const apiOperations = [
   ['export_game_products', '导出在用或停用商品 XLSX', 'export'],
   ['export_outer_packages', '导出外包装规格 XLSX', 'export'],
 ];
+const schemaOperations = [
+  ['market_order_export', '异步导出市场订单（测评订单）XLSX；时间范围必填，支持字段分组与单元格合并控制', 'export', 'market-order-export.js'],
+];
 
 test('the independent MCP registry preserves all business metadata and public API parity', async () => {
   const metadata = listOperations().map(({ name, description, effect }) => [name, description, effect])
     .sort(([a], [b]) => a.localeCompare(b));
-  assert.deepEqual(metadata, [...business.map(([name, description, effect]) => [name, description, effect]), ...apiOperations,
+  assert.deepEqual(metadata, [...business.map(([name, description, effect]) => [name, description, effect]),
+    ...apiOperations,
+    ...schemaOperations.map(([name, description, effect]) => [name, description, effect]),
     ['market_order_create', '预览或创建红人市场订单，按 SKU 项目拆单', 'write']]
     .sort(([a], [b]) => a.localeCompare(b)));
-  const expected = [...business.map(([name]) => name), ...apiOperations.map(([name]) => name)].sort();
+  const expected = [...business.map(([name]) => name), ...apiOperations.map(([name]) => name),
+    ...schemaOperations.map(([name]) => name)].sort();
   const api = await import('../index.mjs');
   const callable = Object.entries(api).filter(([name]) => name !== 'erpClient').map(([name]) => name).sort();
   const publicNames = expected.map((name) => ({ erp_options: 'erpOptions', packing_detail_export: 'exportPackingDetails' })[name]
@@ -123,7 +129,11 @@ test('all MCP schemas preserve every business argument primitive, default and om
 test('all operation boundaries exclude credentials, output, hooks and arbitrary parameters', () => {
   for (const { name } of listOperations()) {
     const operation = getOperation(name);
-    const valid = name === 'export_outer_packages' ? { flowStatus: '1' } : {};
+    const valid = name === 'export_outer_packages'
+      ? { flowStatus: '1' }
+      : name === 'market_order_export'
+        ? { startDate: '2026-12-23', endDate: '2026-12-23' }
+        : {};
     for (const field of [...hidden, 'baseUrl', 'url', 'route', 'onProgress', 'outputPath', 'unexpected']) {
       assert.equal(operation.schema.safeParse({ ...valid, [field]: 'injected' }).success, false, `${name}.${field}`);
       assert.throws(() => operation.invoke({ ...valid, [field]: 'injected' }));
@@ -162,7 +172,7 @@ test('startup and listing load no business code and perform no config/session/ne
     global.fetch = () => { throw Error('unexpected network'); };
     require('node:child_process').spawnSync = () => { throw Error('unexpected process'); };
     const catalog = require('./scripts/mcp-catalog.js');
-    assert.equal(catalog.listOperations().length, 26);
+    assert.equal(catalog.listOperations().length, 27);
     assert.equal(catalog.listOperations('inventory').length, 1);
     assert.equal(require.cache[require.resolve('./scripts/shared.js')], undefined);
   `;
@@ -226,6 +236,40 @@ test('every MCP adapter invokes its existing callable and only exports receive p
     }
     mock.mock.restore();
   }
+  for (const [name, , effect, script] of schemaOperations) {
+    const operation = getOperation(name);
+    const module = require(path.join('../scripts', script));
+    const sample = { startDate: '2026-12-23', endDate: '2026-12-23' };
+    const expected = { ...operation.schema.parse(sample), output: hooks.outputPath, onProgress };
+    assert.throws(() => operation.invoke(sample), /outputPath/);
+    const result = { original: name };
+    const mock = t.mock.method(module, 'main', (options) => {
+      assert.deepEqual(options, expected, name);
+      return result;
+    });
+    assert.equal(operation.invoke(sample, hooks), result, name);
+    assert.equal(mock.mock.callCount(), 1);
+    mock.mock.restore();
+  }
+});
+
+test('market_order_export discovery, schema validation and example parity', () => {
+  assert.equal(listOperations('市场订单 导出')[0].name, 'market_order_export');
+  assert.equal(listOperations('测评订单')[0].name, 'market_order_export');
+  const described = describeOperation('market_order_export');
+  assert.equal(described.effect, 'export');
+  assert.equal(described.execution, 'job');
+  assert.equal(described.inputSchema.additionalProperties, false);
+  assert.match(described.requirements.join('\n'), /EXPORT_BUSY/);
+  const example = described.examples[0];
+  assert.equal(example.operation, 'market_order_export');
+  const parsed = getOperation('market_order_export').schema.parse(example.params);
+  assert.equal(parsed.timeType, 'input_date');
+  assert.equal(parsed.mergeCells, false);
+  assert.equal(getOperation('market_order_export').schema.safeParse({ startDate: '2026-12-23', endDate: '2026-12-23', fields: { basic: ['id', 'custom_erp_col'] } }).success, true);
+  assert.equal(getOperation('market_order_export').schema.safeParse({ startDate: '2026-12-23', endDate: '2026-12-22' }).success, false);
+  assert.equal(getOperation('market_order_export').schema.safeParse({ startDate: '2026-12-23', endDate: '2026-12-23', fields: ['unknown_col'] }).success, false);
+  assert.equal(getOperation('market_order_export').schema.safeParse({}).success, false);
 });
 
 test('API export adapters call actual public exports with their intended ERP routes and fields', async (t) => {

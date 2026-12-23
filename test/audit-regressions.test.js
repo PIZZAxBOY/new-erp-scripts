@@ -293,6 +293,17 @@ test('all export downloads refuse cross-origin redirects', async (t) => {
   const start = '2026-01-01 00:00:00', end = '2026-01-31 23:59:59';
   const params = { mode: 'sku', aggregate_by: 'sku', date_dimension: 'monthly',
     date_range: `${start} & ${end}`, index: 'sales-volume' };
+  const marketOrderPayload = {
+    is_merge: '0',
+    export_field_basic: ['id', 'transaction_id'],
+    export_field_product_info: ['sku_str'],
+    export_field_receinfo: [],
+    export_field_seller_info: [],
+    export_field_transaction_info: [],
+    export_field_warehouse_info: [],
+    search_params: { search_type: '3', order_status: '', created_at: `${start} & ${end}` },
+    type: 1,
+  };
   const baseUrl = await startServer(t, (request, response) => {
     const route = new URL(request.url, 'http://local').searchParams.get('r');
     if (route === '/settings/download-center/download-file') {
@@ -303,9 +314,11 @@ test('all export downloads refuse cross-origin redirects', async (t) => {
     if (route === exportRoute) { submitted = true; data = {}; request.resume(); }
     else if (route === '/warehouse/packing-order/list') data = { totalCount: 1, list: [{ id: 1, site_type: 'DEMO-DEST' }] };
     else if (route === '/settings/download-center/index') data = { list: submitted ? [{ id: 1, status: '3',
-      route_url: exportRoute.slice(1), field_selects: '{"basic":["sku","name_cn","price"]}',
+      route_url: exportRoute.slice(1),
+      field_selects: exportRoute.includes('market-order') ? 'id,transaction_id,sku_str' : '{"basic":["sku","name_cn","price"]}',
       add_condition: JSON.stringify(exportRoute.includes('outer-package') ? { flow_status: '2' }
-        : exportRoute.includes('packing-order') ? query : { params }), start_date: start, end_date: end }] : [] };
+        : exportRoute.includes('packing-order') ? query
+          : exportRoute.includes('market-order') ? marketOrderPayload : { params }), start_date: start, end_date: end }] : [] };
     else { response.statusCode = 404; return response.end('{}'); }
     response.end(JSON.stringify({ code: 200, data }));
   });
@@ -317,6 +330,8 @@ test('all export downloads refuse cross-origin redirects', async (t) => {
       { project: 'JY', warehouses: ['DEMO-DEST'], startDate: '2026-01-01', endDate: '2026-01-31' }],
     ['salesVolumeExport', '/statistics/sales-volume/download-list',
       { startDate: '2026-01-01', endDate: '2026-01-31', output: path.join(directory, 'sales.csv') }],
+    ['marketOrderExport', '/marketing/market-order/export',
+      { startDate: '2026-01-01', endDate: '2026-01-31', fields: ['id', 'transaction_id', 'sku_str'] }],
   ]) {
     exportRoute = route; submitted = false;
     await assert.rejects(api[name]({ token: 'fake-audit-token', ...extra }));
@@ -342,6 +357,17 @@ test('all export polls abort within the remaining deadline instead of waiting a 
     date_range: `${start} & ${end}`, index: 'sales-volume' };
   const packing = { auction_site: 'JY', site_type: 'DEMO-DEST', status: '', time_type: 'out_time',
     scan_date: `${start} & ${end}` };
+  const marketOrderPayload = {
+    is_merge: '0',
+    export_field_basic: ['id', 'transaction_id'],
+    export_field_product_info: ['sku_str'],
+    export_field_receinfo: [],
+    export_field_seller_info: [],
+    export_field_transaction_info: [],
+    export_field_warehouse_info: [],
+    search_params: { search_type: '3', order_status: '', created_at: `${start} & ${end}` },
+    type: 1,
+  };
   t.mock.method(global, 'fetch', async (input, options) => {
     const current = new URL(input).searchParams.get('r');
     if (current === route) return json({});
@@ -352,9 +378,11 @@ test('all export polls abort within the remaining deadline instead of waiting a 
     if (calls === 2) {
       clock = 20 * 60_000 - 25;
       return json({ list: [{ id: 'ours', status: '2', route_url: route.slice(1),
-        start_date: start, end_date: end, field_selects: '{"basic":["sku","name_cn","price"]}',
+        start_date: start, end_date: end,
+        field_selects: route.includes('market-order') ? 'id,transaction_id,sku_str' : '{"basic":["sku","name_cn","price"]}',
         add_condition: JSON.stringify(route === '/statistics/sales-volume/download-list'
-          ? { params } : route.includes('packing-order') ? packing : { flow_status: '2' }) }] });
+          ? { params } : route.includes('packing-order') ? packing
+            : route.includes('market-order') ? marketOrderPayload : { flow_status: '2' }) }] });
     }
     return new Promise((resolve, reject) => {
       options.signal.addEventListener('abort', () => {
@@ -370,6 +398,8 @@ test('all export polls abort within the remaining deadline instead of waiting a 
       { project: 'JY', warehouses: ['DEMO-DEST'], startDate: '2026-01-01', endDate: '2026-01-31' }],
     ['salesVolumeExport', '/statistics/sales-volume/download-list',
       { startDate: '2026-01-01', endDate: '2026-01-31', output: path.join(os.tmpdir(), `erp-deadline-${process.pid}.csv`) }],
+    ['marketOrderExport', '/marketing/market-order/export',
+      { startDate: '2026-01-01', endDate: '2026-01-31', fields: ['id', 'transaction_id', 'sku_str'] }],
   ]) {
     route = exportRoute; calls = 0; clock = 0; aborted = false;
     await assert.rejects(api[name]({ token: 'fake-token', ...extra }), /timed out|timeout|aborted/i);
