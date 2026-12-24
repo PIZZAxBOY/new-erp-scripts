@@ -25,7 +25,14 @@ import {
   type SalesSummaryOutput,
 } from './mcp-results.ts';
 
-const ORDER_ERRORS = new Set(['ORDER_PREPARATION_FAILED', 'ORDER_RESULT_UNCERTAIN']);
+const WRITE_ERRORS = new Set([
+  'ORDER_PREPARATION_FAILED',
+  'ORDER_RESULT_UNCERTAIN',
+  'COMMISSION_PREPARATION_FAILED',
+  'COMMISSION_DUPLICATE',
+  'COMMISSION_LOCK_TIMEOUT',
+  'COMMISSION_RESULT_UNCERTAIN',
+]);
 const ACTIVE = new Set<JobRecord['state']>(['queued', 'running']);
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -343,8 +350,9 @@ export function createJobs({ rootDir, getOperation, waitMs = 750 }: CreateJobsOp
               else if (typeof prop === 'number' && Number.isFinite(prop)) saved[key] = prop;
             }
             if (definition.effect === 'write') {
-              saved.orders = structuredClone(progress.orders);
+              if (progress.orders !== undefined) saved.orders = structuredClone(progress.orders);
               if (progress.project) saved.project = progress.project;
+              if (progress.commission !== undefined) saved.commission = structuredClone(progress.commission);
             }
             if (
               entry.record.operation === 'packing_detail_export'
@@ -377,7 +385,7 @@ export function createJobs({ rootDir, getOperation, waitMs = 750 }: CreateJobsOp
       entry.record.error = cause instanceof AuthRequiredError || causeCode === 'LOGIN_REQUIRED'
         ? { code: 'LOGIN_REQUIRED', message: 'The ERP session needs browser login.' }
         : {
-          code: definition.effect === 'write' && causeCode && ORDER_ERRORS.has(causeCode)
+          code: definition.effect === 'write' && causeCode && WRITE_ERRORS.has(causeCode)
             ? causeCode
             : 'EXECUTION_FAILED',
           message: redactSensitiveText(errorMessage(cause) || 'ERP execution failed.', [session.token, session.username]).slice(0, 1200),

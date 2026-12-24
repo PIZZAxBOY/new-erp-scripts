@@ -47,6 +47,7 @@ const hidden = new Set(['username', 'password', 'token', 'output']);
 
 const business: ReadonlyArray<readonly [string, string, OperationEffect, string, string?]> = [
   ['market_order_list', '查询市场订单与订单原始字段', 'read', 'market-order-list.ts'],
+  ['commission_list', '查询营销佣金管理记录与核对状态', 'read', 'commission-list.ts'],
   ['catalog_list', '查找商品分类与分类 ID', 'read', 'catalog-list.ts'],
   ['category_summary', '按分类统计 SKU 记录行数，不是销量或排名；自动抓取全部分页，成本高', 'read', 'category-summary.ts'],
   ['game_product_batch', '批量查询多个商品 SKU', 'read', 'game-product-batch.ts'],
@@ -96,12 +97,14 @@ test('the independent MCP registry preserves all business metadata and public AP
       ...apiOperations.map(([name, description, effect]) => [name, description, effect]),
       ...schemaOperations.map(([name, description, effect]) => [name, description, effect]),
       ['market_order_create', '预览或创建红人市场订单，按 SKU 项目拆单', 'write'],
+      ['commission_create', '预览或录入营销佣金记录，按交易号精确查重', 'write'],
     ].sort(([a], [b]) => a.localeCompare(b)),
   );
   const expected = [
     ...business.map(([name]) => name),
     ...apiOperations.map(([name]) => name),
     ...schemaOperations.map(([name]) => name),
+    'commission_create',
   ].sort();
   const api = await import('../src/index.ts');
   const callable = Object.entries(api).filter(([name]) => name !== 'erpClient').map(([name]) => name).sort();
@@ -212,7 +215,19 @@ test('all operation boundaries exclude credentials, output, hooks and arbitrary 
         ? { startDate: '2026-12-23', endDate: '2026-12-23' }
         : name === 'market_order_create'
           ? { influencerCode: 'DEMO-CUSTOMER', skus: ['DEMO-SKU'] }
-          : {};
+          : name === 'commission_create'
+            ? {
+              project: 'JY',
+              platform: 'Shopify',
+              transactionId: 'DEMO-TXN-001',
+              money: '10.00',
+              currency: 'USD',
+              payType: 'paypal',
+              payDate: '2026-12-23',
+              useGroup: '外联',
+              useType: '联盟佣金',
+            }
+            : {};
     for (const field of [...hidden, 'baseUrl', 'url', 'route', 'onProgress', 'outputPath', 'unexpected']) {
       assert.equal(operation.schema.safeParse({ ...valid, [field]: 'injected' }).success, false, `${name}.${field}`);
       assert.throws(() => operation.invoke({ ...valid, [field]: 'injected' }));
@@ -265,7 +280,7 @@ test('startup and listing load no business code and perform no config/session/ne
     childProcess.spawnSync = () => { throw new Error('unexpected process'); };
 
     const catalog = await import('./src/mcp-catalog.ts');
-    assert.equal(catalog.listOperations().length, 27);
+    assert.equal(catalog.listOperations().length, 29);
     assert.equal(catalog.listOperations('inventory').length, 1);
     assert.deepEqual(loaded, ['mcp-catalog.ts']);
   `;
@@ -392,6 +407,34 @@ test('every MCP adapter invokes its existing callable and only exports receive p
     });
     try {
       assert.equal(operation.invoke(sample, hooks), result, 'market_order_create');
+      assert.equal(spy.mock.calls.length, 1);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+  {
+    const operation = await getOperation('commission_create');
+    const mod = (await import('../src/commission-create.ts')) as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const sample = {
+      project: 'JY',
+      platform: 'Shopify',
+      transactionId: 'DEMO-TXN-001',
+      money: '10.00',
+      currency: 'USD',
+      payType: 'paypal',
+      payDate: '2026-12-23',
+      useGroup: '外联',
+      useType: '联盟佣金',
+    };
+    const expected = operation.schema.parse(sample) as Record<string, unknown>;
+    const result = { original: 'commission_create' };
+    const spy = spyOn(mod, 'main').mockImplementation((options: unknown, receivedHooks: unknown) => {
+      assert.deepEqual(options, expected, 'commission_create');
+      assert.equal(receivedHooks, hooks, 'commission_create hooks');
+      return result;
+    });
+    try {
+      assert.equal(operation.invoke(sample, hooks), result, 'commission_create');
       assert.equal(spy.mock.calls.length, 1);
     } finally {
       spy.mockRestore();

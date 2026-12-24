@@ -1,6 +1,8 @@
 import { main as packingBatchListMain } from './packing-batch-list.ts';
 import { main as marketOrderListMain } from './market-order-list.ts';
 import { main as marketOrderExportMain } from './market-order-export.ts';
+import { main as commissionListMain } from './commission-list.ts';
+import { main as commissionCreateMain } from './commission-create.ts';
 import { main as packingBatchDetailMain } from './packing-batch-detail.ts';
 import { main as outerPackageListMain } from './outer-package-list.ts';
 import { main as inventoryListMain } from './inventory-list.ts';
@@ -26,6 +28,8 @@ import { main as planDeliveryOrderListMain } from './plan-delivery-order-list.ts
 export const catalogList = catalogListMain;
 export const marketOrderList = marketOrderListMain;
 export const marketOrderExport = marketOrderExportMain;
+export const commissionList = commissionListMain;
+export const commissionCreate = commissionCreateMain;
 export const categorySummary = categorySummaryMain;
 export const gameProductBatch = gameProductBatchMain;
 export const gameProductList = gameProductListMain;

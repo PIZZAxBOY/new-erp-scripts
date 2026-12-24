@@ -59,6 +59,8 @@ const loaders: Record<string, () => Promise<OperationModule>> = {
   'market-order-list.ts': () => import('./market-order-list.ts') as Promise<OperationModule>,
   'market-order-export.ts': () => import('./market-order-export.ts') as Promise<OperationModule>,
   'market-order-create.ts': () => import('./market-order-create.ts') as Promise<OperationModule>,
+  'commission-list.ts': () => import('./commission-list.ts') as Promise<OperationModule>,
+  'commission-create.ts': () => import('./commission-create.ts') as Promise<OperationModule>,
   'catalog-list.ts': () => import('./catalog-list.ts') as Promise<OperationModule>,
   'category-summary.ts': () => import('./category-summary.ts') as Promise<OperationModule>,
   'game-product-batch.ts': () => import('./game-product-batch.ts') as Promise<OperationModule>,
@@ -116,6 +118,38 @@ const registry = new Map<string, RegistryEntry>([
       operation: 'market_order_create',
       requestId: 'sample-order-001-preview',
       params: { influencerCode: 'DEMO-CUSTOMER', skus: ['DEMO-SKU'], logistics: { JY: '4PX-LYT-R-QC' } },
+    }],
+  }],
+  ['commission_list', {
+    name: 'commission_list',
+    description: '查询营销佣金管理记录与核对状态',
+    effect: 'read',
+    load: loaders['commission-list.ts'],
+    keywords: ['佣金', '佣金管理', '佣金列表', '交易号', 'commission', 'list'],
+  }],
+  ['commission_create', {
+    name: 'commission_create',
+    description: '预览或录入营销佣金记录，按交易号精确查重',
+    effect: 'write',
+    load: loaders['commission-create.ts'],
+    keywords: ['佣金', '佣金录入', '添加佣金', '红人佣金', '联盟佣金', 'commission', 'create'],
+    examples: [{
+      description: '预览录入一条 JY Shopify 联盟佣金记录',
+      operation: 'commission_create',
+      requestId: 'sample-commission-001-preview',
+      params: {
+        project: 'JY',
+        platform: 'Shopify',
+        orderId: '0',
+        transactionId: 'DEMO-TXN-001',
+        money: '10.00',
+        currency: 'USD',
+        payType: 'paypal',
+        payDate: '2026-12-23',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        remark: 'eXtremeRate Affiliate Commissions',
+      },
     }],
   }],
   ['catalog_list', { name: 'catalog_list', description: '查找商品分类与分类 ID', effect: 'read', load: loaders['catalog-list.ts'] }],
@@ -245,7 +279,11 @@ async function metadata(entry: RegistryEntry): Promise<{
 function requirementsFor(entry: RegistryEntry, args: ArgSpec[]): string[] {
   const requirements = ['Requires a fresh saved personal ERP login. Business validators enforce required filters and valid values.'];
   if (entry.effect === 'write') {
-    requirements.push('预览和正式提交分别使用稳定的 requestId。核对预览并获得用户授权后，以新的 requestId 和 dryRun=false 提交。查询 jobs.status 跟踪订单编号。提交结果不明确时先核对 ERP，避免重复下单。 每张已创建订单的 reviewNotification 字段记录企微审核通知结果。');
+    if (entry.name === 'commission_create') {
+      requirements.push('预览和正式提交分别使用稳定的 requestId。核对预览并获得用户授权后，以新的 requestId 和 dryRun=false 提交。提交结果不明确时先调用 commission_list 按 transactionId 核对 ERP，避免重复录入。创建人（create_user）由当前登录的 ERP 账号自动绑定。');
+    } else {
+      requirements.push('预览和正式提交分别使用稳定的 requestId。核对预览并获得用户授权后，以新的 requestId 和 dryRun=false 提交。查询 jobs.status 跟踪订单编号。提交结果不明确时先核对 ERP，避免重复下单。 每张已创建订单的 reviewNotification 字段记录企微审核通知结果。');
+    }
   }
   if (entry.effect === 'export') {
     requirements.push(
@@ -272,6 +310,7 @@ function requirementsFor(entry: RegistryEntry, args: ArgSpec[]): string[] {
   }
   const scope: Record<string, string> = {
     market_order_list: '保留 ERP 原始行及顺序，同页同 ID 且所有字段相同的行也会保留。totalCount 和 fetchedCount 按行计数，统计订单数时需按 ID 去重。同 ID 内容冲突或跨页重复时查询失败。',
+    commission_list: 'transactionId 筛选在 ERP 侧按子串模糊匹配，查重时须按返回记录的 transaction_id 字段做精确比对。',
     market_order_export: 'startDate 与 endDate 必填，纯日期自动补为当日 00:00:00 与 23:59:59；timeType 可选 created_at（下单时间，默认）或 input_date（导入时间）。mergeCells 默认 true（合并单元格，对应 ERP is_merge="0"），设为 false 不合并（is_merge="1"）。fields 可传已知字段名数组（自动归入对应分组），或按 basic/product_info/receinfo/seller_info/transaction_info/warehouse_info 六个分组传对象以支持自定义 ERP 字段。若 ERP 提示已存在导出任务则抛出 EXPORT_BUSY，不复用旧任务。',
     category_summary: '仅统计各分类 SKU 销售记录行数，不累计销售件数，也不是 SKU 销量排名。无论 pageSize 多小都会读取全部匹配分页（默认每页 100 条、最多 100 页）；没有 Top N 或单页模式。仅在明确需要分类记录计数时使用；查询销量、热销或前 N 名请直接用 sales_volume_ranking，不要先运行此工具。',
     sales_volume_ranking: '销量/热销/Top N 首选此工具，不需要先查 category_summary。startDate/endDate 必填；默认 productTypeCate="5"（顶级物料），显式 "6" 查询二级物料，显式 "" 查询全部类型。默认 source=export：只提交一次异步导出，等待下载完整 CSV 后排序；Top N（N<=100）用 page=1、pageSize=N、fetchAll=false 截取结果，不减少上游导出量。fetchAll=true 返回全部排名，指定 sku 时精确过滤并返回全部匹配结果。长时间范围不要先调用列表接口；异步导出仍可能排队或失败，最长等待约20分钟，CSV上限64MiB，不能保证耗时。可显式 source=list 使用旧列表模式：单页仅支持销量降序，其他排序或 sku 查询需完整分页，maxPages 仅限制 list。MCP 用稳定 requestId 提交并轮询同一 jobId，勿反复创建任务。不猜测缺失销量、未知 CSV 表头或 mean 口径。',
