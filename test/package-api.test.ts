@@ -11,6 +11,8 @@ const root = path.resolve(import.meta.dir, '..');
 const EXPECTED_EXPORTS = [
   'marketOrderList',
   'marketOrderExport',
+  'commissionList',
+  'commissionCreate',
   'catalogList',
   'categorySummary',
   'exportGameProducts',
@@ -54,7 +56,7 @@ interface TextContentBlock {
 }
 
 test('package retains the stable JavaScript API exports', async () => {
-  assert.equal(EXPECTED_EXPORTS.length, 27);
+  assert.equal(EXPECTED_EXPORTS.length, 29);
   assert.deepEqual(Object.keys(srcApi).sort(), EXPECTED_EXPORTS);
   const packageSpecifier: string = 'new-erp-mcp';
   const api = (await import(packageSpecifier)) as typeof srcApi;
@@ -63,7 +65,7 @@ test('package retains the stable JavaScript API exports', async () => {
   assert.equal(typeof api.erpClient.requestJson, 'function');
 });
 
-test('packed package exposes stdio and HTTP MCP launchers and serves two tools with 27 operations', async () => {
+test('packed package exposes stdio and HTTP MCP launchers and serves two tools with 29 operations', async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-mcp-package-')));
   try {
     const packed = spawnSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], {
@@ -128,8 +130,8 @@ test('packed package exposes stdio and HTTP MCP launchers and serves two tools w
     await fs.writeFile(
       consumerFile,
       [
-        "import { erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking } from 'new-erp-mcp';",
-        'export const checks = [erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking];',
+        "import { commissionCreate, commissionList, erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking } from 'new-erp-mcp';",
+        'export const checks = [commissionCreate, commissionList, erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking];',
       ].join('\n'),
     );
     await fs.writeFile(
@@ -192,7 +194,7 @@ test('packed package exposes stdio and HTTP MCP launchers and serves two tools w
       const discovery = await client.callTool({ name: 'erp_discover', arguments: {} });
       const discoveryContent = discovery.content as TextContentBlock[];
       const operations = (JSON.parse(discoveryContent[0].text) as { operations: Array<{ name: string }> }).operations;
-      assert.equal(operations.filter(({ name }) => !name.includes('.')).length, 27);
+      assert.equal(operations.filter(({ name }) => !name.includes('.')).length, 29);
       assert.equal(operations.filter(({ name }) => name.includes('.')).length, 9);
 
       const missing = await client.callTool({

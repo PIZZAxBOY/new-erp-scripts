@@ -1,0 +1,460 @@
+import assert from 'node:assert/strict';
+import { test } from 'bun:test';
+import { main as commissionList } from '../src/commission-list.ts';
+import { main as commissionCreate, schema as commissionCreateSchema } from '../src/commission-create.ts';
+import { withErpContext } from '../src/shared.ts';
+import { describeOperation, getOperation, listOperations } from '../src/mcp-catalog.ts';
+
+const SELECTED_OPTIONS = {
+  is_verified_text: { '1': '待核对', '2': '已核对' },
+  create_user: { '166': 'DemoUser' },
+  auction_site: [
+    { company_code: 'JY', company_name: 'JY', detail: ['Shopify', 'Market', 'Amazon'] },
+    { company_code: 'YS', company_name: 'YS', detail: ['AliExpress', 'Market', 'Shopify'] },
+    { company_code: 'HX', company_name: 'HX', detail: ['Shopify', 'Market'] },
+  ],
+  pay_type: ['paypal', 'Payoneer', '个人报销'],
+  use_group: ['外联', '社媒', '广告'],
+  use_type: ['联盟佣金', '测评', '刷单'],
+  currency_list: { USD: 'USD', JPY: 'JPY', CNY: 'CNY', '[edi': '[edi' },
+};
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+async function withMockFetch(
+  handler: (url: URL, init?: RequestInit) => Response | Promise<Response>,
+  run: () => Promise<void>,
+): Promise<void> {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+    return handler(new URL(raw), init);
+  }) as unknown as typeof fetch;
+  try {
+    await run();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+test('commission_list builds ERP filters and validates arguments', async () => {
+  const calls: Array<{ route: string | null; params: Record<string, string> }> = [];
+  await withMockFetch((url) => {
+    calls.push({
+      route: url.searchParams.get('r'),
+      params: Object.fromEntries(url.searchParams.entries()),
+    });
+    return jsonResponse({
+      code: 200,
+      data: {
+        totalCount: 1,
+        list: [{ id: '6106', order_id: '0', transaction_id: 'TX-100', money: '259.66', currency: 'USD' }],
+      },
+    });
+  }, async () => {
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      const result = await commissionList({
+        id: '6106',
+        orderId: '0',
+        transactionId: 'TX-100',
+        project: 'JY',
+        platform: 'Shopify',
+        payType: 'paypal',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        verified: '1',
+        createUser: '166',
+      });
+      assert.equal(result.totalCount, 1);
+      assert.equal(result.list[0].id, '6106');
+    });
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].route, '/marketing/commission-management/list');
+  assert.equal(calls[0].params.id, '6106');
+  assert.equal(calls[0].params.order_id, '0');
+  assert.equal(calls[0].params.transaction_id, 'TX-100');
+  assert.equal(calls[0].params.auction_site, 'JY');
+  assert.equal(calls[0].params.auction_site_type, 'Shopify');
+  assert.equal(calls[0].params.pay_type, 'paypal');
+  assert.equal(calls[0].params.use_group, '外联');
+  assert.equal(calls[0].params.use_type, '联盟佣金');
+  assert.equal(calls[0].params.is_verified, '1');
+  assert.equal(calls[0].params.create_user, '166');
+
+  await assert.rejects(
+    commissionList({ verified: '9' }),
+    /verified must be one of/,
+  );
+  await assert.rejects(
+    commissionList({ id: '0' }),
+    /id must be a positive integer string/,
+  );
+  await assert.rejects(
+    commissionList({ orderId: 'abc' }),
+    /orderId must be a non-negative integer string/,
+  );
+});
+
+test('commission_create schema validates calendar dates, positive 2-decimal money, and strict keys', () => {
+  const base = {
+    project: 'JY',
+    platform: 'Shopify',
+    transactionId: 'TX-VALID-01',
+    money: 259.66,
+    currency: 'USD',
+    payType: 'paypal',
+    payDate: '2026-12-23',
+    useGroup: '外联',
+    useType: '联盟佣金',
+  };
+  const parsed = commissionCreateSchema.parse(base);
+  assert.equal(parsed.orderId, '0');
+  assert.equal(parsed.dryRun, true);
+  assert.equal(parsed.allowDuplicate, false);
+  assert.equal(parsed.remark, '');
+
+  assert.equal(commissionCreateSchema.safeParse({ ...base, payDate: '2026-02-30' }).success, false);
+  assert.equal(commissionCreateSchema.safeParse({ ...base, money: 0 }).success, false);
+  assert.equal(commissionCreateSchema.safeParse({ ...base, money: -10 }).success, false);
+  assert.equal(commissionCreateSchema.safeParse({ ...base, money: '10.123' }).success, false);
+  assert.equal(commissionCreateSchema.safeParse({ ...base, money: 10.123 }).success, false);
+  assert.equal(commissionCreateSchema.safeParse({ ...base, transactionId: 'BAD\nTX' }).success, false);
+  assert.equal(commissionCreateSchema.safeParse({ ...base, extraField: 'nope' }).success, false);
+});
+
+test('commission_create dryRun normalizes options, ignores fuzzy substring matches, and never posts', async () => {
+  let postCount = 0;
+  await withMockFetch((url, init) => {
+    const route = url.searchParams.get('r');
+    if (init?.method === 'POST') postCount += 1;
+    assert.equal(route, '/marketing/commission-management/list');
+    if (url.searchParams.get('transaction_id')) {
+      return jsonResponse({
+        code: 200,
+        data: {
+          totalCount: 1,
+          list: [
+            {
+              id: '9001',
+              order_id: '0',
+              transaction_id: 'TX-EXACT-EXTRA',
+              money: '10.00',
+              currency: 'USD',
+              auction_site: 'JY',
+              auction_site_type: 'Shopify',
+              pay_type: 'paypal',
+              pay_date: '2026-12-23',
+              use_group: '外联',
+              use_type: '联盟佣金',
+              remark: '',
+              is_verified_text: '待核对',
+              add_time: '2026-12-23 10:00:00',
+            },
+          ],
+        },
+      });
+    }
+    return jsonResponse({
+      code: 200,
+      data: { totalCount: 1, list: [{ id: '1' }], selected_options: SELECTED_OPTIONS },
+    });
+  }, async () => {
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      const preview = await commissionCreate({
+        project: 'jy',
+        platform: 'shopify',
+        transactionId: 'TX-EXACT',
+        money: 259.66,
+        currency: 'usd',
+        payType: 'PayPal',
+        payDate: '2026-12-23',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        remark: 'eXtremeRate Affiliate Commissions',
+      });
+      assert.equal(preview.dryRun, true);
+      assert.equal(preview.duplicateCount, 0);
+      assert.equal(preview.wouldBlock, false);
+      assert.deepEqual(preview.payload, {
+        auction_site: 'JY',
+        auction_site_type: 'Shopify',
+        order_id: '0',
+        transaction_id: 'TX-EXACT',
+        money: '259.66',
+        currency: 'USD',
+        pay_type: 'paypal',
+        pay_date: '2026-12-23',
+        use_group: '外联',
+        use_type: '联盟佣金',
+        other_company: 'JY',
+        remark: 'eXtremeRate Affiliate Commissions',
+      });
+
+      await assert.rejects(
+        commissionCreate({
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-EXACT',
+          money: '10',
+          currency: '[edi',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+        }),
+        /币种/,
+      );
+    });
+  });
+  assert.equal(postCount, 0);
+});
+
+test('commission_create blocks exact duplicates on submit unless allowDuplicate is true', async () => {
+  let postCount = 0;
+  const existingRow = {
+    id: '6122',
+    order_id: '0',
+    transaction_id: 'TX-DUP-1',
+    money: '259.66',
+    currency: 'USD',
+    auction_site: 'JY',
+    auction_site_type: 'Shopify',
+    pay_type: 'paypal',
+    pay_date: '2026-12-23',
+    use_group: '外联',
+    use_type: '联盟佣金',
+    remark: 'eXtremeRate Affiliate Commissions',
+    is_verified_text: '待核对',
+    add_time: '2026-12-24 16:00:00',
+  };
+
+  await withMockFetch((url, init) => {
+    const route = url.searchParams.get('r');
+    if (route === '/marketing/commission-management/create') {
+      postCount += 1;
+      return jsonResponse({ code: 200, msg: '操作成功', data: [] });
+    }
+    if (url.searchParams.get('transaction_id')) {
+      return jsonResponse({ code: 200, data: { totalCount: 1, list: [existingRow] } });
+    }
+    return jsonResponse({ code: 200, data: { totalCount: 1, list: [existingRow], selected_options: SELECTED_OPTIONS } });
+  }, async () => {
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      const preview = await commissionCreate({
+        project: 'JY',
+        platform: 'Shopify',
+        transactionId: 'TX-DUP-1',
+        money: '259.66',
+        currency: 'USD',
+        payType: 'paypal',
+        payDate: '2026-12-23',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        dryRun: true,
+      });
+      assert.equal(preview.dryRun, true);
+      assert.equal(preview.duplicateCount, 1);
+      assert.equal(preview.wouldBlock, true);
+      assert.equal(preview.duplicates[0].id, '6122');
+
+      await assert.rejects(
+        commissionCreate({
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-DUP-1',
+          money: '259.66',
+          currency: 'USD',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+          dryRun: false,
+        }),
+        (error: unknown) => (error as { code?: string })?.code === 'COMMISSION_DUPLICATE',
+      );
+    });
+  });
+  assert.equal(postCount, 0);
+});
+
+test('commission_create submits JSON payload, reads back created record, and emits progress', async () => {
+  let created = false;
+  let postedBody: Record<string, unknown> | undefined;
+  const events: unknown[] = [];
+
+  await withMockFetch((url, init) => {
+    const route = url.searchParams.get('r');
+    if (route === '/marketing/commission-management/create') {
+      assert.equal(init?.method, 'POST');
+      assert.equal(new Headers(init?.headers).get('token'), 'tok-demo');
+      postedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      created = true;
+      return jsonResponse({ code: 200, msg: '操作成功', data: [] });
+    }
+    if (url.searchParams.get('transaction_id')) {
+      const list = created
+        ? [{
+          id: '6199',
+          order_id: '0',
+          transaction_id: 'TX-NEW-1',
+          money: '259.66',
+          currency: 'USD',
+          auction_site: 'JY',
+          auction_site_type: 'Shopify',
+          pay_type: 'paypal',
+          pay_date: '2026-12-23',
+          use_group: '外联',
+          use_type: '联盟佣金',
+          remark: 'eXtremeRate Affiliate Commissions',
+          is_verified_text: '待核对',
+          add_time: '2026-12-24 16:20:00',
+        }]
+        : [];
+      return jsonResponse({ code: 200, data: { totalCount: list.length, list } });
+    }
+    return jsonResponse({ code: 200, data: { totalCount: 0, list: [], selected_options: SELECTED_OPTIONS } });
+  }, async () => {
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      const result = await commissionCreate(
+        {
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-NEW-1',
+          money: 259.66,
+          currency: 'USD',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+          sharedProjects: ['JY', 'YS'],
+          remark: 'eXtremeRate Affiliate Commissions',
+          dryRun: false,
+        },
+        { onProgress: (progress) => { events.push(progress); } },
+      );
+
+      assert.equal(result.dryRun, false);
+      assert.equal(result.recordId, '6199');
+      assert.equal(result.verifiedByReadback, true);
+      assert.equal(result.record?.id, '6199');
+      assert.equal(postedBody?.other_company, 'JY,YS');
+      assert.equal(postedBody?.money, '259.66');
+    });
+  });
+
+  assert.deepEqual(events, [
+    { stage: 'submitting', project: 'JY' },
+    { stage: 'submitted', project: 'JY', commission: { transactionId: 'TX-NEW-1', recordId: '6199' } },
+  ]);
+});
+
+test('commission_create logs in explicitly when username/password override is provided', async () => {
+  const seenTokens: string[] = [];
+  let loginUser = '';
+  const prevBaseUrl = process.env.NEW_ERP_BASE_URL;
+  process.env.NEW_ERP_BASE_URL = 'https://erp.example.test';
+  try {
+    await withMockFetch((url, init) => {
+      const route = url.searchParams.get('r');
+      if (route === '/user/check-login') {
+        const body = JSON.parse(String(init?.body)) as { username: string };
+        loginUser = body.username;
+        return jsonResponse({ code: 200, data: { token: 'explicit-user-token', user_id: '166' } });
+      }
+      seenTokens.push(new Headers(init?.headers).get('token') || '');
+      if (url.searchParams.get('transaction_id')) {
+        return jsonResponse({ code: 200, data: { totalCount: 0, list: [] } });
+      }
+      return jsonResponse({ code: 200, data: { totalCount: 0, list: [], selected_options: SELECTED_OPTIONS } });
+    }, async () => {
+      await assert.rejects(
+        commissionCreate({
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-CRED-1',
+          money: '10.00',
+          currency: 'USD',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+          username: 'DEMO_USER',
+        }),
+        /username and password must both be provided/,
+      );
+
+      const preview = await commissionCreate({
+        project: 'JY',
+        platform: 'Shopify',
+        transactionId: 'TX-CRED-1',
+        money: '10.00',
+        currency: 'USD',
+        payType: 'paypal',
+        payDate: '2026-12-23',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        username: 'DEMO_USER',
+        password: 'DEMO_PASSWORD',
+      });
+      assert.equal(preview.dryRun, true);
+    });
+  } finally {
+    if (prevBaseUrl === undefined) delete process.env.NEW_ERP_BASE_URL;
+    else process.env.NEW_ERP_BASE_URL = prevBaseUrl;
+  }
+
+  assert.equal(loginUser, 'DEMO_USER');
+  assert.deepEqual(seenTokens, ['explicit-user-token', 'explicit-user-token']);
+});
+
+test('commission_create throws COMMISSION_RESULT_UNCERTAIN on post failure', async () => {
+  await withMockFetch((url) => {
+    const route = url.searchParams.get('r');
+    if (route === '/marketing/commission-management/create') {
+      return jsonResponse({ code: 500, msg: 'server busy' }, 500);
+    }
+    if (url.searchParams.get('transaction_id')) {
+      return jsonResponse({ code: 200, data: { totalCount: 0, list: [] } });
+    }
+    return jsonResponse({ code: 200, data: { totalCount: 0, list: [], selected_options: SELECTED_OPTIONS } });
+  }, async () => {
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      await assert.rejects(
+        commissionCreate({
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-FAIL-1',
+          money: '10.00',
+          currency: 'USD',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+          dryRun: false,
+        }),
+        (error: unknown) => (error as { code?: string })?.code === 'COMMISSION_RESULT_UNCERTAIN',
+      );
+    });
+  });
+});
+
+test('MCP discovery exposes commission_list and commission_create with valid examples', async () => {
+  assert.ok(listOperations('佣金录入').some(({ name }) => name === 'commission_create'));
+  assert.ok(listOperations('佣金列表').some(({ name }) => name === 'commission_list'));
+  const desc = await describeOperation('commission_create');
+  assert.equal(desc.effect, 'write');
+  assert.match(desc.requirements.join('\n'), /create_user/);
+  const example = desc.examples?.[0];
+  assert.ok(example);
+  const op = await getOperation(example.operation);
+  const parsed = op.schema.parse(example.params) as Record<string, unknown>;
+  assert.equal(parsed.project, 'JY');
+  assert.equal(parsed.dryRun, true);
+});
