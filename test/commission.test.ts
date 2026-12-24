@@ -439,10 +439,243 @@ test('commission_create throws COMMISSION_RESULT_UNCERTAIN on post failure', asy
           useType: '联盟佣金',
           dryRun: false,
         }),
-        (error: unknown) => (error as { code?: string })?.code === 'COMMISSION_RESULT_UNCERTAIN',
+        (error: unknown) => {
+          const err = error as { code?: string; stage?: string; transactionId?: string; recordId?: string | null };
+          return err?.code === 'COMMISSION_RESULT_UNCERTAIN'
+            && err.stage === 'submit'
+            && err.transactionId === 'TX-FAIL-1'
+            && err.recordId === null;
+        },
       );
     });
   });
+});
+
+test('commission_create serializes concurrent submissions for the same transactionId to prevent duplicate writes', async () => {
+  const createdRows: Array<Record<string, unknown>> = [];
+  let postCount = 0;
+
+  await withMockFetch(async (url, init) => {
+    const route = url.searchParams.get('r');
+    if (route === '/marketing/commission-management/create') {
+      postCount += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      createdRows.push({
+        id: String(7000 + postCount),
+        ...body,
+        is_verified_text: '待核对',
+        add_time: '2026-12-24 16:30:00',
+      });
+      return jsonResponse({ code: 200, msg: '操作成功', data: [] });
+    }
+    if (url.searchParams.get('transaction_id')) {
+      const target = url.searchParams.get('transaction_id');
+      const matched = createdRows.filter((row) => String(row.transaction_id).includes(String(target)));
+      return jsonResponse({ code: 200, data: { totalCount: matched.length, list: matched } });
+    }
+    return jsonResponse({ code: 200, data: { totalCount: createdRows.length, list: createdRows, selected_options: SELECTED_OPTIONS } });
+  }, async () => {
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      const payload = {
+        project: 'JY',
+        platform: 'Shopify',
+        transactionId: 'TX-RACE-1',
+        money: '88.88',
+        currency: 'USD',
+        payType: 'paypal',
+        payDate: '2026-12-23',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        dryRun: false,
+      };
+      const [first, second] = await Promise.allSettled([
+        commissionCreate(payload),
+        commissionCreate(payload),
+      ]);
+      const fulfilled = [first, second].filter((item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof commissionCreate>>> => item.status === 'fulfilled');
+      const rejected = [first, second].filter((item): item is PromiseRejectedResult => item.status === 'rejected');
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.equal(fulfilled[0].value.dryRun, false);
+      assert.equal((rejected[0].reason as { code?: string })?.code, 'COMMISSION_DUPLICATE');
+    });
+  });
+
+  assert.equal(postCount, 1);
+  assert.equal(createdRows.length, 1);
+});
+
+test('commission_create fails closed as COMMISSION_RESULT_UNCERTAIN when readback fails or misses the record', async () => {
+  const cases: Array<{
+    name: string;
+    createData: unknown;
+    readback: () => Response | Promise<Response>;
+    expectedId: string | null;
+  }> = [
+    {
+      name: 'readback timeout error',
+      createData: '7101',
+      readback: () => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+      expectedId: '7101',
+    },
+    {
+      name: 'readback HTTP 502',
+      createData: [],
+      readback: () => jsonResponse({ code: 502, msg: 'bad gateway' }, 502),
+      expectedId: null,
+    },
+    {
+      name: 'readback non-JSON parse failure',
+      createData: { id: '7103' },
+      readback: () => new Response('<html>gateway error</html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+      expectedId: '7103',
+    },
+    {
+      name: 'readback empty list after POST 200',
+      createData: '7104',
+      readback: () => jsonResponse({ code: 200, data: { totalCount: 0, list: [] } }),
+      expectedId: '7104',
+    },
+  ];
+
+  for (const scenario of cases) {
+    let submitted = false;
+    const progressEvents: unknown[] = [];
+    await withMockFetch((url) => {
+      const route = url.searchParams.get('r');
+      if (route === '/marketing/commission-management/create') {
+        submitted = true;
+        return jsonResponse({ code: 200, msg: '操作成功', data: scenario.createData });
+      }
+      if (url.searchParams.get('transaction_id')) {
+        if (!submitted) return jsonResponse({ code: 200, data: { totalCount: 0, list: [] } });
+        return scenario.readback();
+      }
+      return jsonResponse({ code: 200, data: { totalCount: 0, list: [], selected_options: SELECTED_OPTIONS } });
+    }, async () => {
+      await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+        await assert.rejects(
+          commissionCreate(
+            {
+              project: 'JY',
+              platform: 'Shopify',
+              transactionId: `TX-RB-${scenario.expectedId ?? 'NONE'}`,
+              money: '12.34',
+              currency: 'USD',
+              payType: 'paypal',
+              payDate: '2026-12-23',
+              useGroup: '外联',
+              useType: '联盟佣金',
+              dryRun: false,
+            },
+            { onProgress: (event) => { progressEvents.push(event); } },
+          ),
+          (error: unknown) => {
+            const err = error as { code?: string; stage?: string; recordId?: string | null; transactionId?: string };
+            assert.equal(err?.code, 'COMMISSION_RESULT_UNCERTAIN', scenario.name);
+            assert.equal(err?.stage, 'readback', scenario.name);
+            assert.equal(err?.recordId, scenario.expectedId, scenario.name);
+            assert.equal(err?.transactionId, `TX-RB-${scenario.expectedId ?? 'NONE'}`, scenario.name);
+            if (scenario.expectedId) {
+              assert.match(String((error as Error).message), new RegExp(scenario.expectedId));
+            }
+            return true;
+          },
+        );
+      });
+    });
+
+    assert.deepEqual(progressEvents, [
+      { stage: 'submitting', project: 'JY' },
+      {
+        stage: 'unconfirmed',
+        project: 'JY',
+        commission: { transactionId: `TX-RB-${scenario.expectedId ?? 'NONE'}`, recordId: scenario.expectedId },
+      },
+    ], scenario.name);
+  }
+});
+
+test('commission_create isolates explicit account override from outer ERP context across options, dedupe, post and readback', async () => {
+  const observed: Array<{ route: string | null; method: string; token: string | null }> = [];
+  let created = false;
+  let outerGetSessionCalls = 0;
+
+  await withMockFetch((url, init) => {
+    const route = url.searchParams.get('r');
+    const method = init?.method ?? 'GET';
+    const token = new Headers(init?.headers).get('token');
+    observed.push({ route, method, token });
+
+    if (route === '/user/check-login') {
+      const body = JSON.parse(String(init?.body)) as { username: string };
+      assert.equal(body.username, 'ACCOUNT_B');
+      return jsonResponse({ code: 200, data: { token: 'token-account-b', user_id: '202' } });
+    }
+    if (route === '/marketing/commission-management/create') {
+      created = true;
+      return jsonResponse({ code: 200, msg: '操作成功', data: '7202' });
+    }
+    if (url.searchParams.get('transaction_id')) {
+      const list = created
+        ? [{
+          id: '7202',
+          order_id: '0',
+          transaction_id: 'TX-CROSS-CTX',
+          money: '50.00',
+          currency: 'USD',
+          auction_site: 'JY',
+          auction_site_type: 'Shopify',
+          pay_type: 'paypal',
+          pay_date: '2026-12-23',
+          use_group: '外联',
+          use_type: '联盟佣金',
+          remark: '',
+          is_verified_text: '待核对',
+          add_time: '2026-12-24 16:35:00',
+        }]
+        : [];
+      return jsonResponse({ code: 200, data: { totalCount: list.length, list } });
+    }
+    return jsonResponse({ code: 200, data: { totalCount: 0, list: [], selected_options: SELECTED_OPTIONS } });
+  }, async () => {
+    await withErpContext(
+      {
+        baseUrl: 'https://erp.example.test',
+        token: 'token-account-a',
+        getSession: async () => {
+          outerGetSessionCalls += 1;
+          return { token: 'token-account-a' };
+        },
+      },
+      async () => {
+        const result = await commissionCreate({
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-CROSS-CTX',
+          money: '50.00',
+          currency: 'USD',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+          dryRun: false,
+          username: 'ACCOUNT_B',
+          password: 'PASSWORD_B',
+        });
+        assert.equal(result.dryRun, false);
+        assert.equal(result.recordId, '7202');
+      },
+    );
+  });
+
+  assert.equal(outerGetSessionCalls, 0);
+  const authenticatedCalls = observed.filter((entry) => entry.route !== '/user/check-login');
+  assert.equal(authenticatedCalls.length, 4);
+  for (const call of authenticatedCalls) {
+    assert.equal(call.token, 'token-account-b', `${call.method} ${call.route} must use account B token`);
+  }
 });
 
 test('MCP discovery exposes commission_list and commission_create with valid examples', async () => {

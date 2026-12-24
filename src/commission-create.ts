@@ -3,8 +3,10 @@ import {
   ArgumentError,
   getBaseUrl,
   loginToken,
+  normalizeBaseUrl,
   requestJson,
   resolveToken,
+  withErpContext,
   type AuthTokenArgs,
 } from './shared.ts';
 import { queryData, queryList, type RowRecord } from './query.ts';
@@ -12,6 +14,8 @@ import { failure } from './mcp-job-store.ts';
 
 const projectCode = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/);
 const positiveId = z.union([z.number().int().positive(), z.string().trim().regex(/^[1-9]\d*$/)]);
+
+const transactionLocks = new Map<string, Promise<void>>();
 
 function isCalendarDate(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -21,6 +25,50 @@ function isCalendarDate(value: string): boolean {
   const day = Number(match[3]);
   const date = new Date(Date.UTC(year, month - 1, day));
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+async function awaitWithAbort(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise;
+  if (signal.aborted) throw signal.reason;
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function withTransactionLock<T>(
+  key: string,
+  signal: AbortSignal | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = transactionLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current, () => current);
+  transactionLocks.set(key, tail);
+
+  try {
+    await awaitWithAbort(previous, signal);
+    if (signal?.aborted) throw signal.reason;
+    return await operation();
+  } finally {
+    release();
+    if (transactionLocks.get(key) === tail) {
+      transactionLocks.delete(key);
+    }
+  }
 }
 
 export const schema = z.strictObject({
@@ -118,16 +166,16 @@ export interface CommissionCreateDryRunResult {
 
 export interface CommissionCreateSubmitResult {
   dryRun: false;
-  recordId: string | null;
-  verifiedByReadback: boolean;
+  recordId: string;
+  verifiedByReadback: true;
   payload: CommissionCreatePayload;
-  record: ExistingCommissionSummary | null;
+  record: ExistingCommissionSummary;
 }
 
 export type CommissionCreateResult = CommissionCreateDryRunResult | CommissionCreateSubmitResult;
 
 export interface CommissionCreateProgress {
-  stage: 'submitting' | 'submitted';
+  stage: 'submitting' | 'submitted' | 'unconfirmed';
   project: string;
   commission?: {
     transactionId: string;
@@ -220,18 +268,38 @@ function extractRecordId(data: unknown): string | null {
   return null;
 }
 
-async function resolveAuthToken(auth: AuthTokenArgs): Promise<string> {
-  const token = String(auth.token ?? '').trim();
-  if (token) return token;
+function uncertainFailure(
+  message: string,
+  details: { transactionId: string; recordId: string | null; stage: 'submit' | 'readback' },
+): Error {
+  return Object.assign(failure('COMMISSION_RESULT_UNCERTAIN', message), details);
+}
+
+async function withResolvedAuth<T>(
+  auth: AuthTokenArgs,
+  operation: (token: string) => Promise<T>,
+): Promise<T> {
+  const explicitToken = String(auth.token ?? '').trim();
   const hasUsername = Boolean(String(auth.username ?? '').trim());
   const hasPassword = Boolean(String(auth.password ?? '').trim());
-  if (hasUsername || hasPassword) {
-    if (!hasUsername || !hasPassword) {
+
+  if (explicitToken || hasUsername || hasPassword) {
+    if (!explicitToken && (!hasUsername || !hasPassword)) {
       throw new ArgumentError('username and password must both be provided when overriding ERP credentials');
     }
-    return (await loginToken({ username: auth.username, password: auth.password, signal: auth.signal })).token;
+    const baseUrl = normalizeBaseUrl(getBaseUrl());
+    const token = explicitToken
+      || (
+        await withErpContext(
+          { baseUrl, signal: auth.signal },
+          () => loginToken({ username: auth.username, password: auth.password, signal: auth.signal }),
+        )
+      ).token;
+    return withErpContext({ baseUrl, token, signal: auth.signal }, () => operation(token));
   }
-  return resolveToken(auth);
+
+  const token = await resolveToken(auth);
+  return operation(token);
 }
 
 async function plan(
@@ -303,26 +371,14 @@ async function plan(
   return { payload, duplicates };
 }
 
-export async function main(
-  input: CommissionCreateOptions,
-  { onProgress }: CommissionCreateContext = {},
-): Promise<CommissionCreateResult> {
-  const { token: inputToken, username, password, signal, ...rawParams } = input;
-  const params = schema.parse(rawParams);
-  const token = await resolveAuthToken({ token: inputToken, username, password, signal });
+async function submitWithVerification(
+  params: CommissionCreateParams,
+  token: string,
+  signal: AbortSignal | undefined,
+  onProgress?: CommissionCreateContext['onProgress'],
+): Promise<CommissionCreateSubmitResult> {
   const { payload, duplicates } = await plan(params, token, signal);
   const wouldBlock = duplicates.length > 0 && !params.allowDuplicate;
-
-  if (params.dryRun) {
-    return {
-      dryRun: true,
-      payload,
-      duplicateCount: duplicates.length,
-      duplicates,
-      wouldBlock,
-    };
-  }
-
   if (wouldBlock) {
     const existingIds = duplicates.map((item) => item.id).filter(Boolean).join(', ');
     throw failure(
@@ -352,14 +408,19 @@ export async function main(
     }
     directId = extractRecordId(json?.data);
   } catch {
-    throw failure(
-      'COMMISSION_RESULT_UNCERTAIN',
+    await onProgress?.({
+      stage: 'unconfirmed',
+      project: payload.auction_site,
+      commission: { transactionId: payload.transaction_id, recordId: null },
+    });
+    throw uncertainFailure(
       `佣金记录（transactionId=${payload.transaction_id}）提交未确认。请先调用 commission_list 按交易号核对 ERP，再决定是否重试。`,
+      { transactionId: payload.transaction_id, recordId: null, stage: 'submit' },
     );
   }
 
   let matchedRecord: ExistingCommissionSummary | null = null;
-  let verifiedByReadback = false;
+  let readbackError: unknown;
   try {
     const { list } = await queryList(
       '/marketing/commission-management/list',
@@ -373,12 +434,26 @@ export async function main(
       (directId ? exactMatches.find((row) => row.id === directId) : undefined)
       ?? exactMatches.find((row) => row.id && !existingIds.has(row.id))
       ?? null;
-    verifiedByReadback = matchedRecord !== null;
-  } catch {
-    verifiedByReadback = false;
+  } catch (error) {
+    readbackError = error;
   }
 
-  const recordId = directId ?? matchedRecord?.id ?? null;
+  if (!matchedRecord || !matchedRecord.id) {
+    const recordId = directId;
+    await onProgress?.({
+      stage: 'unconfirmed',
+      project: payload.auction_site,
+      commission: { transactionId: payload.transaction_id, recordId },
+    });
+    const idHint = recordId ? `，提交响应返回 ID=${recordId}` : '';
+    const reason = readbackError ? '回读请求失败' : '回读未找到新增记录';
+    throw uncertainFailure(
+      `佣金记录（transactionId=${payload.transaction_id}${idHint}）已收到提交响应但${reason}，状态未确认。请先调用 commission_list 核对 ERP，切勿盲目重试。`,
+      { transactionId: payload.transaction_id, recordId, stage: 'readback' },
+    );
+  }
+
+  const recordId = directId ?? matchedRecord.id;
   await onProgress?.({
     stage: 'submitted',
     project: payload.auction_site,
@@ -388,8 +463,32 @@ export async function main(
   return {
     dryRun: false,
     recordId,
-    verifiedByReadback,
+    verifiedByReadback: true,
     payload,
     record: matchedRecord,
   };
+}
+
+export async function main(
+  input: CommissionCreateOptions,
+  { onProgress }: CommissionCreateContext = {},
+): Promise<CommissionCreateResult> {
+  const { token: inputToken, username, password, signal, ...rawParams } = input;
+  const params = schema.parse(rawParams);
+
+  return withResolvedAuth({ token: inputToken, username, password, signal }, async (token) => {
+    if (params.dryRun) {
+      const { payload, duplicates } = await plan(params, token, signal);
+      return {
+        dryRun: true,
+        payload,
+        duplicateCount: duplicates.length,
+        duplicates,
+        wouldBlock: duplicates.length > 0 && !params.allowDuplicate,
+      };
+    }
+
+    const lockKey = `${normalizeBaseUrl(getBaseUrl())}\0${params.transactionId}`;
+    return withTransactionLock(lockKey, signal, () => submitWithVerification(params, token, signal, onProgress));
+  });
 }
