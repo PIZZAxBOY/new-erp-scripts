@@ -1,3 +1,7 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
   ArgumentError,
@@ -10,12 +14,34 @@ import {
   type AuthTokenArgs,
 } from './shared.ts';
 import { queryData, queryList, type RowRecord } from './query.ts';
-import { failure } from './mcp-job-store.ts';
+import { alive, digest, failure } from './mcp-job-store.ts';
 
 const projectCode = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/);
 const positiveId = z.union([z.number().int().positive(), z.string().trim().regex(/^[1-9]\d*$/)]);
 
 const transactionLocks = new Map<string, Promise<void>>();
+const LOCK_POLL_MS = 25;
+const LOCK_WAIT_TIMEOUT_MS = 60_000;
+const EMPTY_LOCK_STALE_MS = 10_000;
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === 'object' && 'code' in error
+    ? String((error as { code?: unknown }).code)
+    : undefined;
+}
+
+function defaultCommissionLockDir(): string {
+  const configured = String(process.env.NEW_ERP_COMMISSION_LOCK_DIR ?? '').trim();
+  if (configured) return path.resolve(configured);
+  if (process.platform === 'win32') {
+    const base = String(process.env.LOCALAPPDATA ?? '').trim() || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'new-erp', 'commission-locks');
+  }
+  const base = String(process.env.XDG_STATE_HOME ?? '').trim()
+    || String(process.env.XDG_CONFIG_HOME ?? '').trim()
+    || path.join(os.homedir(), '.config');
+  return path.join(base, 'new-erp', 'commission-locks');
+}
 
 function isCalendarDate(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -25,6 +51,21 @@ function isCalendarDate(value: string): boolean {
   const day = Number(match[3]);
   const date = new Date(Date.UTC(year, month - 1, day));
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function awaitWithAbort(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -46,6 +87,84 @@ async function awaitWithAbort(promise: Promise<void>, signal?: AbortSignal): Pro
   });
 }
 
+async function tryReclaimStaleLock(lockDir: string): Promise<boolean> {
+  const ownerFile = path.join(lockDir, 'owner.json');
+  try {
+    const raw = await fs.readFile(ownerFile, 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (typeof parsed?.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0 && !alive(parsed.pid)) {
+      await fs.rm(ownerFile, { force: true }).catch(() => {});
+      await fs.rmdir(lockDir);
+      return true;
+    }
+    return false;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      try {
+        const stat = await fs.stat(lockDir);
+        if (Date.now() - stat.mtimeMs > EMPTY_LOCK_STALE_MS) {
+          await fs.rmdir(lockDir);
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+async function withCrossProcessLock<T>(
+  key: string,
+  signal: AbortSignal | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const lockRoot = defaultCommissionLockDir();
+  await fs.mkdir(lockRoot, { recursive: true, mode: 0o700 });
+  const lockDir = path.join(lockRoot, `${digest(key)}.lock`);
+  const ownerFile = path.join(lockDir, 'owner.json');
+  const lockId = crypto.randomUUID();
+  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+
+  let acquired = false;
+  while (!acquired) {
+    if (signal?.aborted) throw signal.reason;
+    try {
+      await fs.mkdir(lockDir, { mode: 0o700 });
+      const tmpOwner = path.join(lockDir, `owner-${lockId}.tmp`);
+      await fs.writeFile(
+        tmpOwner,
+        JSON.stringify({ pid: process.pid, lockId, acquiredAt: new Date().toISOString() }),
+        { mode: 0o600, flag: 'wx' },
+      );
+      await fs.rename(tmpOwner, ownerFile);
+      acquired = true;
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST') throw error;
+      if (await tryReclaimStaleLock(lockDir)) continue;
+      if (Date.now() >= deadline) {
+        throw failure(
+          'COMMISSION_LOCK_TIMEOUT',
+          '同一交易号已有其他进程正在提交，等待互斥锁超时。请先调用 commission_list 核对 ERP 记录后再重试。',
+        );
+      }
+      await sleepWithAbort(Math.min(LOCK_POLL_MS, Math.max(1, deadline - Date.now())), signal);
+    }
+  }
+
+  try {
+    return await operation();
+  } finally {
+    try {
+      const current = JSON.parse(await fs.readFile(ownerFile, 'utf8')) as { lockId?: unknown };
+      if (current?.lockId === lockId) {
+        await fs.rm(ownerFile, { force: true });
+        await fs.rmdir(lockDir);
+      }
+    } catch {}
+  }
+}
+
 async function withTransactionLock<T>(
   key: string,
   signal: AbortSignal | undefined,
@@ -62,7 +181,7 @@ async function withTransactionLock<T>(
   try {
     await awaitWithAbort(previous, signal);
     if (signal?.aborted) throw signal.reason;
-    return await operation();
+    return await withCrossProcessLock(key, signal, operation);
   } finally {
     release();
     if (transactionLocks.get(key) === tail) {
@@ -180,6 +299,7 @@ export interface CommissionCreateProgress {
   commission?: {
     transactionId: string;
     recordId: string | null;
+    readbackRecordIds?: string[];
   };
 }
 
@@ -270,7 +390,12 @@ function extractRecordId(data: unknown): string | null {
 
 function uncertainFailure(
   message: string,
-  details: { transactionId: string; recordId: string | null; stage: 'submit' | 'readback' },
+  details: {
+    transactionId: string;
+    recordId: string | null;
+    readbackRecordIds?: string[];
+    stage: 'submit' | 'readback';
+  },
 ): Error {
   return Object.assign(failure('COMMISSION_RESULT_UNCERTAIN', message), details);
 }
@@ -419,7 +544,7 @@ async function submitWithVerification(
     );
   }
 
-  let matchedRecord: ExistingCommissionSummary | null = null;
+  let exactMatches: ExistingCommissionSummary[] = [];
   let readbackError: unknown;
   try {
     const { list } = await queryList(
@@ -427,33 +552,65 @@ async function submitWithVerification(
       { transaction_id: payload.transaction_id },
       { token, signal, page: 1, pageSize: 100, fetchAll: true },
     );
-    const exactMatches = list
+    exactMatches = list
       .filter((row) => String(row.transaction_id ?? '').trim() === payload.transaction_id)
       .map(summarizeRow);
-    matchedRecord =
-      (directId ? exactMatches.find((row) => row.id === directId) : undefined)
-      ?? exactMatches.find((row) => row.id && !existingIds.has(row.id))
-      ?? null;
   } catch (error) {
     readbackError = error;
   }
 
-  if (!matchedRecord || !matchedRecord.id) {
-    const recordId = directId;
+  const newMatches = exactMatches.filter((row) => row.id && !existingIds.has(row.id));
+  const newMatchIds = newMatches.map((row) => row.id);
+
+  let matchedRecord: ExistingCommissionSummary | null = null;
+  let mismatchReason = '';
+  if (readbackError) {
+    mismatchReason = '回读请求失败';
+  } else if (directId) {
+    const byDirectId = exactMatches.filter((row) => row.id === directId);
+    if (byDirectId.length === 1 && !existingIds.has(directId)) {
+      matchedRecord = byDirectId[0];
+    } else if (byDirectId.length > 1) {
+      mismatchReason = `回读命中多条同 ID=${directId} 记录`;
+    } else if (existingIds.has(directId)) {
+      mismatchReason = `提交返回的 ID=${directId} 与提交前已有记录冲突`;
+    } else if (newMatchIds.length > 0) {
+      mismatchReason = `提交返回的 ID=${directId} 与回读新增记录不一致（回读 ID: ${newMatchIds.join(', ')}）`;
+    } else {
+      mismatchReason = `回读未找到提交返回的 ID=${directId}`;
+    }
+  } else if (newMatches.length === 1) {
+    matchedRecord = newMatches[0];
+  } else if (newMatches.length > 1) {
+    mismatchReason = `回读发现多条新增同交易号记录（ID: ${newMatchIds.join(', ')}）`;
+  } else {
+    mismatchReason = '回读未找到新增记录';
+  }
+
+  if (!matchedRecord || !matchedRecord.id || (directId && matchedRecord.id !== directId)) {
+    const readbackRecordIds = readbackError ? undefined : newMatchIds;
     await onProgress?.({
       stage: 'unconfirmed',
       project: payload.auction_site,
-      commission: { transactionId: payload.transaction_id, recordId },
+      commission: {
+        transactionId: payload.transaction_id,
+        recordId: directId,
+        ...(readbackRecordIds !== undefined ? { readbackRecordIds } : {}),
+      },
     });
-    const idHint = recordId ? `，提交响应返回 ID=${recordId}` : '';
-    const reason = readbackError ? '回读请求失败' : '回读未找到新增记录';
+    const idHint = directId ? `，提交响应返回 ID=${directId}` : '';
     throw uncertainFailure(
-      `佣金记录（transactionId=${payload.transaction_id}${idHint}）已收到提交响应但${reason}，状态未确认。请先调用 commission_list 核对 ERP，切勿盲目重试。`,
-      { transactionId: payload.transaction_id, recordId, stage: 'readback' },
+      `佣金记录（transactionId=${payload.transaction_id}${idHint}）已收到提交响应但${mismatchReason}，状态未确认。请先调用 commission_list 核对 ERP，切勿盲目重试。`,
+      {
+        transactionId: payload.transaction_id,
+        recordId: directId,
+        ...(readbackRecordIds !== undefined ? { readbackRecordIds } : {}),
+        stage: 'readback',
+      },
     );
   }
 
-  const recordId = directId ?? matchedRecord.id;
+  const recordId = matchedRecord.id;
   await onProgress?.({
     stage: 'submitted',
     project: payload.auction_site,

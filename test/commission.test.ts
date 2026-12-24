@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'bun:test';
 import { main as commissionList } from '../src/commission-list.ts';
 import { main as commissionCreate, schema as commissionCreateSchema } from '../src/commission-create.ts';
 import { withErpContext } from '../src/shared.ts';
 import { describeOperation, getOperation, listOperations } from '../src/mcp-catalog.ts';
+import { digest } from '../src/mcp-job-store.ts';
 
 const SELECTED_OPTIONS = {
   is_verified_text: { '1': '待核对', '2': '已核对' },
@@ -31,6 +35,9 @@ async function withMockFetch(
   run: () => Promise<void>,
 ): Promise<void> {
   const original = globalThis.fetch;
+  const prevLockDir = process.env.NEW_ERP_COMMISSION_LOCK_DIR;
+  const lockDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-commission-lock-')));
+  process.env.NEW_ERP_COMMISSION_LOCK_DIR = lockDir;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const raw = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
     return handler(new URL(raw), init);
@@ -39,6 +46,9 @@ async function withMockFetch(
     await run();
   } finally {
     globalThis.fetch = original;
+    if (prevLockDir === undefined) delete process.env.NEW_ERP_COMMISSION_LOCK_DIR;
+    else process.env.NEW_ERP_COMMISSION_LOCK_DIR = prevLockDir;
+    await fs.rm(lockDir, { recursive: true, force: true });
   }
 }
 
@@ -512,6 +522,7 @@ test('commission_create fails closed as COMMISSION_RESULT_UNCERTAIN when readbac
     createData: unknown;
     readback: () => Response | Promise<Response>;
     expectedId: string | null;
+    expectedReadbackIds?: string[];
   }> = [
     {
       name: 'readback timeout error',
@@ -536,12 +547,88 @@ test('commission_create fails closed as COMMISSION_RESULT_UNCERTAIN when readbac
       createData: '7104',
       readback: () => jsonResponse({ code: 200, data: { totalCount: 0, list: [] } }),
       expectedId: '7104',
+      expectedReadbackIds: [],
+    },
+    {
+      name: 'directId mismatches readback record id',
+      createData: '999',
+      readback: () => jsonResponse({
+        code: 200,
+        data: {
+          totalCount: 1,
+          list: [{
+            id: '1000',
+            order_id: '0',
+            transaction_id: 'TX-RB-999',
+            money: '12.34',
+            currency: 'USD',
+            auction_site: 'JY',
+            auction_site_type: 'Shopify',
+            pay_type: 'paypal',
+            pay_date: '2026-12-23',
+            use_group: '外联',
+            use_type: '联盟佣金',
+            remark: '',
+            is_verified_text: '待核对',
+            add_time: '2026-12-24 16:30:00',
+          }],
+        },
+      }),
+      expectedId: '999',
+      expectedReadbackIds: ['1000'],
+    },
+    {
+      name: 'multiple new duplicate records returned on readback without directId',
+      createData: [],
+      readback: () => jsonResponse({
+        code: 200,
+        data: {
+          totalCount: 2,
+          list: [
+            {
+              id: '1001',
+              order_id: '0',
+              transaction_id: 'TX-RB-NONE',
+              money: '12.34',
+              currency: 'USD',
+              auction_site: 'JY',
+              auction_site_type: 'Shopify',
+              pay_type: 'paypal',
+              pay_date: '2026-12-23',
+              use_group: '外联',
+              use_type: '联盟佣金',
+              remark: '',
+              is_verified_text: '待核对',
+              add_time: '2026-12-24 16:30:00',
+            },
+            {
+              id: '1002',
+              order_id: '0',
+              transaction_id: 'TX-RB-NONE',
+              money: '12.34',
+              currency: 'USD',
+              auction_site: 'JY',
+              auction_site_type: 'Shopify',
+              pay_type: 'paypal',
+              pay_date: '2026-12-23',
+              use_group: '外联',
+              use_type: '联盟佣金',
+              remark: '',
+              is_verified_text: '待核对',
+              add_time: '2026-12-24 16:30:01',
+            },
+          ],
+        },
+      }),
+      expectedId: null,
+      expectedReadbackIds: ['1001', '1002'],
     },
   ];
 
   for (const scenario of cases) {
     let submitted = false;
     const progressEvents: unknown[] = [];
+    const txId = `TX-RB-${scenario.expectedId ?? 'NONE'}`;
     await withMockFetch((url) => {
       const route = url.searchParams.get('r');
       if (route === '/marketing/commission-management/create') {
@@ -560,7 +647,7 @@ test('commission_create fails closed as COMMISSION_RESULT_UNCERTAIN when readbac
             {
               project: 'JY',
               platform: 'Shopify',
-              transactionId: `TX-RB-${scenario.expectedId ?? 'NONE'}`,
+              transactionId: txId,
               money: '12.34',
               currency: 'USD',
               payType: 'paypal',
@@ -572,13 +659,25 @@ test('commission_create fails closed as COMMISSION_RESULT_UNCERTAIN when readbac
             { onProgress: (event) => { progressEvents.push(event); } },
           ),
           (error: unknown) => {
-            const err = error as { code?: string; stage?: string; recordId?: string | null; transactionId?: string };
+            const err = error as {
+              code?: string;
+              stage?: string;
+              recordId?: string | null;
+              readbackRecordIds?: string[];
+              transactionId?: string;
+            };
             assert.equal(err?.code, 'COMMISSION_RESULT_UNCERTAIN', scenario.name);
             assert.equal(err?.stage, 'readback', scenario.name);
             assert.equal(err?.recordId, scenario.expectedId, scenario.name);
-            assert.equal(err?.transactionId, `TX-RB-${scenario.expectedId ?? 'NONE'}`, scenario.name);
+            assert.equal(err?.transactionId, txId, scenario.name);
+            assert.deepEqual(err?.readbackRecordIds, scenario.expectedReadbackIds, scenario.name);
             if (scenario.expectedId) {
               assert.match(String((error as Error).message), new RegExp(scenario.expectedId));
+            }
+            if (scenario.expectedReadbackIds?.length) {
+              for (const rbId of scenario.expectedReadbackIds) {
+                assert.match(String((error as Error).message), new RegExp(rbId));
+              }
             }
             return true;
           },
@@ -591,10 +690,190 @@ test('commission_create fails closed as COMMISSION_RESULT_UNCERTAIN when readbac
       {
         stage: 'unconfirmed',
         project: 'JY',
-        commission: { transactionId: `TX-RB-${scenario.expectedId ?? 'NONE'}`, recordId: scenario.expectedId },
+        commission: {
+          transactionId: txId,
+          recordId: scenario.expectedId,
+          ...(scenario.expectedReadbackIds !== undefined ? { readbackRecordIds: scenario.expectedReadbackIds } : {}),
+        },
       },
     ], scenario.name);
   }
+});
+
+test('commission_create serializes concurrent submissions across independent Bun processes', async () => {
+  const lockDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-commission-multiproc-')));
+  const createdRows: Array<Record<string, unknown>> = [];
+  let postCount = 0;
+
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const route = url.searchParams.get('r');
+      if (route === '/marketing/commission-management/create') {
+        postCount += 1;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        const body = (await req.json()) as Record<string, unknown>;
+        const id = String(8000 + postCount);
+        createdRows.push({
+          id,
+          ...body,
+          is_verified_text: '待核对',
+          add_time: '2026-12-24 16:40:00',
+        });
+        return jsonResponse({ code: 200, msg: '操作成功', data: id });
+      }
+      if (route === '/marketing/commission-management/list') {
+        const tx = url.searchParams.get('transaction_id');
+        if (tx) {
+          const matched = createdRows.filter((row) => String(row.transaction_id).includes(tx));
+          return jsonResponse({ code: 200, data: { totalCount: matched.length, list: matched } });
+        }
+        return jsonResponse({
+          code: 200,
+          data: { totalCount: createdRows.length, list: createdRows, selected_options: SELECTED_OPTIONS },
+        });
+      }
+      return jsonResponse({ code: 404, msg: 'not found' }, 404);
+    },
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    const childScript = `
+      import { commissionCreate } from './src/index.ts';
+      try {
+        const res = await commissionCreate({
+          project: 'JY',
+          platform: 'Shopify',
+          transactionId: 'TX-MULTIPROC-1',
+          money: '99.99',
+          currency: 'USD',
+          payType: 'paypal',
+          payDate: '2026-12-23',
+          useGroup: '外联',
+          useType: '联盟佣金',
+          dryRun: false,
+          token: 'multiproc-token',
+        });
+        process.stdout.write(JSON.stringify({ ok: true, recordId: res.recordId, verified: res.verifiedByReadback }));
+      } catch (error) {
+        process.stdout.write(JSON.stringify({ ok: false, code: error?.code || 'ERR', message: error?.message || String(error) }));
+      }
+    `;
+    const env = {
+      ...process.env,
+      NEW_ERP_BASE_URL: baseUrl,
+      NEW_ERP_COMMISSION_LOCK_DIR: lockDir,
+    };
+    const spawnWorker = () => Bun.spawn([process.execPath, '-e', childScript], {
+      cwd: path.resolve(import.meta.dir, '..'),
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    const p1 = spawnWorker();
+    const p2 = spawnWorker();
+    const [out1, out2, err1, err2, code1, code2] = await Promise.all([
+      new Response(p1.stdout).text(),
+      new Response(p2.stdout).text(),
+      new Response(p1.stderr).text(),
+      new Response(p2.stderr).text(),
+      p1.exited,
+      p2.exited,
+    ]);
+    assert.equal(code1, 0, err1);
+    assert.equal(code2, 0, err2);
+
+    const results = [JSON.parse(out1), JSON.parse(out2)] as Array<{ ok: boolean; recordId?: string; verified?: boolean; code?: string }>;
+    const ok = results.filter((item) => item.ok);
+    const failed = results.filter((item) => !item.ok);
+    assert.equal(ok.length, 1);
+    assert.equal(ok[0].recordId, '8001');
+    assert.equal(ok[0].verified, true);
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].code, 'COMMISSION_DUPLICATE');
+    assert.equal(postCount, 1);
+    assert.equal(createdRows.length, 1);
+  } finally {
+    server.stop(true);
+    await fs.rm(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('commission_create reclaims stale cross-process lock left by a dead process', async () => {
+  await withMockFetch((url) => {
+    const route = url.searchParams.get('r');
+    if (route === '/marketing/commission-management/create') {
+      return jsonResponse({ code: 200, msg: '操作成功', data: '8100' });
+    }
+    if (url.searchParams.get('transaction_id')) {
+      return jsonResponse({
+        code: 200,
+        data: {
+          totalCount: 1,
+          list: [{
+            id: '8100',
+            order_id: '0',
+            transaction_id: 'TX-STALE-LOCK',
+            money: '10.00',
+            currency: 'USD',
+            auction_site: 'JY',
+            auction_site_type: 'Shopify',
+            pay_type: 'paypal',
+            pay_date: '2026-12-23',
+            use_group: '外联',
+            use_type: '联盟佣金',
+            remark: '',
+            is_verified_text: '待核对',
+            add_time: '2026-12-24 16:45:00',
+          }],
+        },
+      });
+    }
+    return jsonResponse({ code: 200, data: { totalCount: 0, list: [], selected_options: SELECTED_OPTIONS } });
+  }, async () => {
+    const lockRoot = process.env.NEW_ERP_COMMISSION_LOCK_DIR!;
+    const staleDir = path.join(lockRoot, `${digest('https://erp.example.test\0TX-STALE-LOCK')}.lock`);
+    await fs.mkdir(staleDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(
+      path.join(staleDir, 'owner.json'),
+      JSON.stringify({ pid: 999_999_999, lockId: 'dead-lock', acquiredAt: '2020-01-01T00:00:00.000Z' }),
+      { mode: 0o600 },
+    );
+
+    let firstQuery = true;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const raw = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+      const url = new URL(raw);
+      if (url.searchParams.get('transaction_id') && firstQuery) {
+        firstQuery = false;
+        return jsonResponse({ code: 200, data: { totalCount: 0, list: [] } });
+      }
+      return baseFetch(input, init);
+    }) as unknown as typeof fetch;
+
+    await withErpContext({ baseUrl: 'https://erp.example.test', token: 'tok-demo' }, async () => {
+      const result = await commissionCreate({
+        project: 'JY',
+        platform: 'Shopify',
+        transactionId: 'TX-STALE-LOCK',
+        money: '10.00',
+        currency: 'USD',
+        payType: 'paypal',
+        payDate: '2026-12-23',
+        useGroup: '外联',
+        useType: '联盟佣金',
+        dryRun: false,
+      });
+      assert.equal(result.dryRun, false);
+      assert.equal(result.recordId, '8100');
+      assert.equal(result.verifiedByReadback, true);
+    });
+  });
 });
 
 test('commission_create isolates explicit account override from outer ERP context across options, dedupe, post and readback', async () => {

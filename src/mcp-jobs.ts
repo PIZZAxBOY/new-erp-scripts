@@ -30,6 +30,7 @@ const WRITE_ERRORS = new Set([
   'ORDER_RESULT_UNCERTAIN',
   'COMMISSION_PREPARATION_FAILED',
   'COMMISSION_DUPLICATE',
+  'COMMISSION_LOCK_TIMEOUT',
   'COMMISSION_RESULT_UNCERTAIN',
 ]);
 const ACTIVE = new Set<JobRecord['state']>(['queued', 'running']);
