@@ -1,8 +1,12 @@
 {
   "name": "new-erp-mcp",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Local MCP server and JavaScript API for querying new-erp",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PIZZAxBOY/new-erp-scripts.git"
+  },
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
