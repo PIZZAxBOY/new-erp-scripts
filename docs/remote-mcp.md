@@ -4,10 +4,11 @@
 
 ## aster 滚动发布
 
-- 生产目录为 `~/apps/new-erp-mcp/repo/`，检出 GitHub `origin` 的 `main` 分支。`~/Library/LaunchAgents/com.aster.new-erp-mcp.plist` 从该目录运行 `scripts/mcp-http.js`，由 `KeepAlive` 拉起服务。
+- 生产目录为 `~/apps/new-erp-mcp/repo/`，检出 GitHub `origin` 的 `main` 分支。生产服务支持系统级 LaunchDaemon `/Library/LaunchDaemons/com.aster.new-erp-mcp.plist`（`root:wheel 0600`，`system/com.aster.new-erp-mcp`），并向后兼容旧版用户级 LaunchAgent `~/Library/LaunchAgents/com.aster.new-erp-mcp.plist`（`gui/<uid>/com.aster.new-erp-mcp`），均从该目录运行 `scripts/mcp-http.js`。
 - `~/apps/new-erp-mcp/private/` 保存 `server.json`、令牌、ERP 凭据和 `order-review.env`，`state/` 保存任务、数据及缓存，`logs/` 保存服务日志。这些目录都与 `repo/` 同级。发布只更新检出及其 `node_modules/`，旧版本包可以留在原处。
-- 在本地提交并推送 `main`，从仓库根目录运行 `./ops/deploy-aster.sh`。脚本核对本地 `HEAD` 与 GitHub `main` 一致，再通过 `ssh aster` 检查生产工作区、执行 `git fetch` 和 `git merge --ff-only`。如果生产分支无法快进、存在本地修改，或远端提交在发布期间发生变化，脚本会中止。
-- 首次用脚本安装依赖、依赖清单变更或安装记录缺失时，运行 `bun install --production --frozen-lockfile`。服务由 Bun 直接运行 TypeScript 源码（经由 `scripts/mcp-http.js` 兼容入口），无需构建。脚本通过 `launchctl kill SIGTERM` 让 Bun 释放运行锁，再等待新进程返回 `/healthz` 的 HTTP 200 和 `{"ok":true}`。即使新旧提交相同，也会重启并探测。输出包含新旧提交、服务 PID 和 Git 状态。
+- 在本地提交并推送 `main`，从仓库根目录运行 `./ops/deploy-aster.sh`（支持 `--dry-run` 只读预检，以及 `NEW_ERP_DEPLOY_REPO` / `NEW_ERP_DEPLOY_ROOT` / `NEW_ERP_DEPLOY_BUN` / `NEW_ERP_DEPLOY_CONFIG` 覆盖路径）。脚本核对本地 `HEAD` 与 GitHub `main` 一致后，自动探测 `aster` 上的运行域（优先 `system/com.aster.new-erp-mcp` 或 `/Library/LaunchDaemons/com.aster.new-erp-mcp.plist`，未命中时回退 `gui/<uid>/com.aster.new-erp-mcp`），并通过 `launchctl print` 输出或标准约定路径解析工作目录、Bun 与配置文件，不再要求非 root 直接读取 `0600` LaunchDaemon plist。
+- 若目标运行在 `system/` 域且远端无可用的非交互 `sudo -n` 权限：脚本会在无交互 TTY 时于远端变更前直接 fail-closed 退出并给出交互终端命令提示，不会挂起等待密码；在交互终端中会先更新检出与依赖，再通过 `ssh -t aster 'sudo /bin/launchctl kickstart -k system/com.aster.new-erp-mcp'` 优雅重启，随后等待新 PID 就绪并返回 `/healthz` 的 HTTP 200 与 `{"ok":true}`。若目标运行在旧版 `gui/<uid>/` 域，仍通过 `launchctl kill SIGTERM`（或未运行时 `launchctl kickstart`）让 Bun 释放运行锁并由 `KeepAlive` 拉起。
+- 首次用脚本安装依赖、依赖清单变更或安装记录缺失时，运行 `bun install --production --frozen-lockfile`。服务由 Bun 直接运行 TypeScript 源码（经由 `scripts/mcp-http.js` 兼容入口），无需构建。即使新旧提交相同，也会重启并探测。输出包含新旧提交、服务 PID 和 Git 状态。
 - 如果 SSH 发布中断后遗留了 `~/apps/new-erp-mcp/.deploy.lock/`，先确认发布进程已经退出，再用 `rmdir` 清理空锁目录。
 
 ### 回滚
@@ -21,15 +22,20 @@ previous_commit='填入 Previous commit 的 SHA'
 git reset --keep "$previous_commit"
 ```
 
-如果回滚涉及 `package.json` 或 `bun.lock`，先运行 `PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH" bun install --production --frozen-lockfile`。然后正常停止运行中的 LaunchAgent，让 `KeepAlive` 拉起回滚后的代码。
+如果回滚涉及 `package.json` 或 `bun.lock`，先运行 `PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH" bun install --production --frozen-lockfile`。然后按当前运行域优雅重启服务：
 
 ```sh
+# system/ LaunchDaemon（默认）
+sudo /bin/launchctl kickstart -k system/com.aster.new-erp-mcp
+launchctl print system/com.aster.new-erp-mcp
+
+# 旧版 gui/<uid>/ LaunchAgent
 service="gui/$(id -u)/com.aster.new-erp-mcp"
 launchctl kill SIGTERM "$service"
 launchctl print "$service"
 ```
 
-若服务当时未运行，可用 `launchctl kickstart "$service"` 启动。确认新 PID 后，从 `private/server.json` 读取 `publicUrl` 的主机和 `port`，填入下列命令。检查 HTTP 200 和 `{"ok":true}`，再确认回滚版本。
+旧版 `gui/<uid>/` 若服务当时未运行，可用 `launchctl kickstart "$service"` 启动。确认新 PID 后，从 `private/server.json` 读取 `publicUrl` 的主机和 `port`，填入下列命令。检查 HTTP 200 和 `{"ok":true}`，再确认回滚版本。
 
 ```sh
 public_host='填入 publicUrl 的主机'
