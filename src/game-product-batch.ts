@@ -10,15 +10,19 @@ import {
   positiveInteger,
   requestJson,
   requiredString,
+  withErpContext,
   type AuthTokenArgs,
 } from './shared.ts';
-import { validatePage, type ArgSpec, type RowRecord } from './query.ts';
+import { mapBounded, validatePage, type ArgSpec, type RowRecord } from './query.ts';
+import type { ErpAccountPool } from './account-pool.ts';
 
 export interface GameProductBatchOptions extends AuthTokenArgs {
   skus?: string;
   productTypeCate?: string | number;
   catalogId?: string | number;
   pageSize?: number;
+  concurrency?: number;
+  pool?: ErpAccountPool;
 }
 
 export interface GameProductBatchItem {
@@ -68,12 +72,14 @@ async function queryOneSku({
   pageSize,
   productTypeCate,
   catalogId,
+  signal,
 }: {
   token: string;
   querySku: string;
   pageSize: number;
   productTypeCate: string | null;
   catalogId: string | null;
+  signal?: AbortSignal;
 }): Promise<GameProductBatchItem[]> {
   const url = new URL(`${getBaseUrl()}/index.php`);
   url.searchParams.set('r', '/products/game-product-list/index');
@@ -86,6 +92,7 @@ async function queryOneSku({
   const json = await requestJson(url.href, {
     label: `new-erp game-product-batch sku=${querySku}`,
     headers: { token },
+    signal,
   });
 
   const totalCount = validatePage(json?.data, 1, pageSize, 'new-erp game-product-batch');
@@ -152,15 +159,35 @@ export async function main(argsValue: GameProductBatchOptions = {}): Promise<Gam
   const productTypeCate = productTypeCateValue(argsValue.productTypeCate);
   expandCatalogIds(argsValue.catalogId);
   const pageSize = positiveInteger(argsValue.pageSize, 20, 'pageSize', 100);
-  const token = await resolveToken(argsValue);
-  const catalogRows = argsValue.catalogId ? await fetchCatalogRows(token) : [];
+  const pool = argsValue.pool;
+  const poolSessions = pool ? await pool.sessions(argsValue.signal) : null;
+  const token = poolSessions ? undefined : await resolveToken(argsValue);
+  const catalogRows = argsValue.catalogId
+    ? poolSessions
+      ? await withErpContext({ ...poolSessions[0]!, signal: argsValue.signal }, async () => {
+        const activeToken = await resolveToken({ signal: argsValue.signal });
+        return fetchCatalogRows(activeToken);
+      })
+      : await fetchCatalogRows(token!)
+    : [];
   const catalogId = expandCatalogIds(argsValue.catalogId, catalogRows);
 
-  const outputRows: GameProductBatchItem[] = [];
-  for (const querySku of skus) {
-    const rows = await queryOneSku({ token, querySku, pageSize, productTypeCate, catalogId });
-    outputRows.push(...rows);
-  }
+  const scanOffset = pool ? pool.nextScanOffset() : 0;
+  const grouped = await mapBounded(
+    skus,
+    async (querySku, index, signal) => {
+      if (poolSessions) {
+        const session = poolSessions[(scanOffset + index) % poolSessions.length]!;
+        return withErpContext({ ...session, signal }, async () => {
+          const activeToken = await resolveToken({ signal });
+          return queryOneSku({ token: activeToken, querySku, pageSize, productTypeCate, catalogId, signal });
+        });
+      }
+      return queryOneSku({ token: token!, querySku, pageSize, productTypeCate, catalogId, signal });
+    },
+    { concurrency: argsValue.concurrency ?? 4, signal: argsValue.signal, maxConcurrency: 6 },
+  );
+  const outputRows = grouped.flat();
   if (outputRows.length === 0) throw new EmptyResultError('new-erp game-product-batch', 'No products found');
   return outputRows;
 }

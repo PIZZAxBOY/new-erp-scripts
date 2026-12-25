@@ -2,6 +2,7 @@ import { readSession, sessionExpired, type LocalSession } from './local-session.
 import { normalizeBaseUrl } from './shared.ts';
 import { ownerOf } from './mcp-job-store.ts';
 import { createJobs, type JobSession, type JobsManager } from './mcp-jobs.ts';
+import { createAccountPool } from './account-pool.ts';
 import { createPool, createSplit, normalizeParallelExports, normalizeSingleAccountDays } from './sales-account-pool.ts';
 import { mergeXlsx } from './xlsx-merge.ts';
 import { createSalesCache, type SalesCacheConfig } from './sales-export-cache.ts';
@@ -145,8 +146,14 @@ export function createRemoteRuntime({
     async close() {},
   };
 
-  const load = createPool({
+  const accountPool = createAccountPool({
     getSessions: sessions,
+    maxParallelExports: concurrency,
+    isActive: () => !closed,
+  });
+
+  const load = createPool({
+    pool: accountPool,
     scope: poolScope,
     maxParallelExports: concurrency,
     singleAccountDays: smallRangeDays,
@@ -158,7 +165,7 @@ export function createRemoteRuntime({
   });
 
   const split = createSplit({
-    getSessions: sessions,
+    pool: accountPool,
     maxParallelExports: concurrency,
     singleAccountDays: smallRangeDays,
     isActive: () => !closed,
@@ -182,6 +189,7 @@ export function createRemoteRuntime({
 
   const jobs = createJobs({
     rootDir,
+    useExternalExportPool: files.length > 1,
     async getOperation(name) {
       const operation = await catalog.getOperation(name);
       if (name === 'sales_volume_export') {
@@ -225,36 +233,46 @@ export function createRemoteRuntime({
           },
         };
       }
-      if (name !== 'sales_volume_ranking') return operation;
-      return {
-        ...operation,
-        async invoke(params, hooks) {
-          const mod = await import('./sales-volume-ranking.ts');
-          return mod.main({
-            ...params,
-            onProgress: hooks.onProgress,
-            loadExport: async (options: Parameters<typeof load>[0]) => {
-              const sort = typeof params.sort === 'string' ? params.sort : undefined;
-              const context = {
-                identity: {
-                  accounts: (await sessions()).map(ownerOf),
-                  poolScope,
-                  concurrency,
-                  smallRangeDays,
-                  mean: sort === 'mean',
-                  cacheEpoch: typeof salesCache?.epoch === 'string' ? salesCache.epoch : '',
-                },
-                forceRefresh: Boolean(params.forceRefresh),
-              };
-              if (!dataConfig.enabled) return cache.load(options, context, () => load(options, { sort }));
-              const allowRangeReuse = sort !== 'mean';
-              return storage.load(options, { ...context, allowRangeReuse }, (request: Parameters<typeof load>[0]) =>
-                load(request, { sort }),
-              );
-            },
-          });
-        },
-      };
+      if (name === 'sales_volume_ranking') {
+        return {
+          ...operation,
+          async invoke(params, hooks) {
+            const mod = await import('./sales-volume-ranking.ts');
+            return mod.main({
+              ...params,
+              onProgress: hooks.onProgress,
+              loadExport: async (options: Parameters<typeof load>[0]) => {
+                const sort = typeof params.sort === 'string' ? params.sort : undefined;
+                const context = {
+                  identity: {
+                    accounts: (await sessions()).map(ownerOf),
+                    poolScope,
+                    concurrency,
+                    smallRangeDays,
+                    mean: sort === 'mean',
+                    cacheEpoch: typeof salesCache?.epoch === 'string' ? salesCache.epoch : '',
+                  },
+                  forceRefresh: Boolean(params.forceRefresh),
+                };
+                if (!dataConfig.enabled) return cache.load(options, context, () => load(options, { sort }));
+                const allowRangeReuse = sort !== 'mean';
+                return storage.load(options, { ...context, allowRangeReuse }, (request: Parameters<typeof load>[0]) =>
+                  load(request, { sort }),
+                );
+              },
+            });
+          },
+        };
+      }
+      if (operation.effect === 'export' && files.length > 1) {
+        return {
+          ...operation,
+          async invoke(params, hooks) {
+            return accountPool.runExport(async () => operation.invoke(params, hooks));
+          },
+        };
+      }
+      return operation;
     },
   });
 
@@ -263,6 +281,7 @@ export function createRemoteRuntime({
     jobs,
     async close() {
       closed = true;
+      accountPool.close();
       accounts?.close();
       await jobs.close();
       await auth.close();

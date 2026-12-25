@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import erpClient, {
+  ArgumentError,
   AuthRequiredError,
   CommandExecutionError,
   positiveInteger,
@@ -7,6 +8,9 @@ import erpClient, {
   resolveToken,
   requestJson,
 } from './shared.ts';
+import type { ErpAccountPool } from './account-pool.ts';
+import { splitMonths } from './sales-account-pool.ts';
+import { mergeXlsx } from './xlsx-merge.ts';
 import {
   combineAbortSignals,
   downloadExportWorkbook,
@@ -38,8 +42,10 @@ export interface PackingExportProgress {
 
 export interface PackingExportResult {
   taskId: string;
+  taskIds?: string[];
   query: PackingOrderQuery;
   boxes: number;
+  parts?: number;
   file?: Uint8Array | null;
   output?: string | null;
   outputPath?: string | null;
@@ -61,6 +67,8 @@ export interface PackingAccountSplitParams {
   run: (range: { start: string; end: string }, ctx: PackingAccountSplitContext) => Promise<PackingExportResult>;
 }
 
+export type PackingSplitBy = 'auto' | 'month' | 'warehouse' | 'none';
+
 export interface PackingDetailExportOptions extends PackingOrderListOptions {
   output?: string;
   outputPath?: string;
@@ -68,12 +76,16 @@ export interface PackingDetailExportOptions extends PackingOrderListOptions {
   pollIntervalMs?: number;
   timeoutMs?: number;
   taskId?: string;
+  pool?: ErpAccountPool;
+  splitBy?: PackingSplitBy;
+  singleAccountDays?: number;
   beforeSubmit?: () => void | Promise<void>;
   onProgress?: (progress: PackingExportProgress) => void | Promise<void>;
   accountSplit?: (params: PackingAccountSplitParams) => Promise<PackingExportResult>;
 }
 
 const route = '/warehouse/packing-order/down-packing-detail';
+const MAX_PACKING_MERGE_BYTES = 128 * 1024 * 1024;
 
 export const args: ArgSpec[] = [
   ...listArgs.filter((arg) => !['page', 'pageSize', 'fetchAll', 'maxPages'].includes(arg.name)),
@@ -109,6 +121,7 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
           endDate: range.end,
           output: undefined,
           outputPath: undefined,
+          pool: undefined,
           accountSplit: undefined,
           beforeSubmit: ctx.beforeSubmit,
           onProgress:
@@ -127,6 +140,156 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
       return { ...result, file: undefined, output: null, outputPath: null, bytes: 0 };
     }
     return result;
+  }
+
+  if (options.pool) {
+    const pool = options.pool;
+    const splitBy = options.splitBy ?? 'auto';
+    if (!['auto', 'month', 'warehouse', 'none'].includes(splitBy)) {
+      throw new ArgumentError('splitBy must be one of: auto, month, warehouse, none');
+    }
+    const poolSessions = await pool.sessions(effectiveSignal);
+    if (resumeId) {
+      if (poolSessions.length > 1) {
+        throw new ArgumentError('cannot combine taskId resume with a multi-account pool');
+      }
+      return pool.runExport(
+        ({ beforeSubmit }) =>
+          main({
+            ...options,
+            pool: undefined,
+            token: undefined,
+            beforeSubmit,
+          }),
+        { signal: effectiveSignal },
+      );
+    }
+
+    const shardCap = Math.min(poolSessions.length, pool.maxParallelExports);
+    const [start, end] = String(query.scan_date || '').split(' & ');
+    const warehouses = String(query.site_type || '').split(',').filter(Boolean);
+
+    type ShardSpec = { startDate: string; endDate: string; warehouses: string[] };
+    let shards: ShardSpec[] = [];
+
+    if (shardCap >= 2 && splitBy !== 'none') {
+      if (splitBy === 'auto' || splitBy === 'month') {
+        const ranges = splitMonths(start!, end!, shardCap, options.singleAccountDays ?? 31);
+        if (ranges.length >= 2) {
+          shards = ranges.map((range) => ({
+            startDate: range.start,
+            endDate: range.end,
+            warehouses,
+          }));
+        }
+      }
+      if (shards.length === 0 && (splitBy === 'auto' || splitBy === 'warehouse') && warehouses.length >= 2) {
+        const bucketCount = Math.min(warehouses.length, shardCap);
+        const buckets: string[][] = Array.from({ length: bucketCount }, () => []);
+        warehouses.forEach((warehouse, idx) => {
+          buckets[idx % bucketCount]!.push(warehouse);
+        });
+        shards = buckets.map((bucket) => ({
+          startDate: start!,
+          endDate: end!,
+          warehouses: bucket,
+        }));
+      }
+    }
+
+    if (shards.length <= 1) {
+      return pool.runExport(
+        ({ beforeSubmit }) =>
+          main({
+            ...options,
+            pool: undefined,
+            token: undefined,
+            beforeSubmit,
+          }),
+        { signal: effectiveSignal },
+      );
+    }
+
+    const shardResults = await Promise.allSettled(
+      shards.map((shard, index) =>
+        pool.runExport(
+          ({ beforeSubmit }) =>
+            main({
+              ...options,
+              startDate: shard.startDate,
+              endDate: shard.endDate,
+              warehouses: shard.warehouses,
+              pool: undefined,
+              token: undefined,
+              output: undefined,
+              outputPath: undefined,
+              beforeSubmit,
+              onProgress: (progress) =>
+                options.onProgress?.({
+                  ...progress,
+                  taskId: undefined,
+                  phase: `part ${index + 1}/${shards.length}`,
+                }),
+            }),
+          { signal: effectiveSignal },
+        ),
+      ),
+    );
+    const failed = shardResults.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+    if (failed) {
+      throw new CommandExecutionError(
+        `Account pool: a packing export segment failed; no partial export returned (${redactSensitiveText(
+          failed.reason instanceof Error ? failed.reason.message : String(failed.reason),
+        )})`,
+      );
+    }
+    const completed = shardResults.map((item) => (item as PromiseFulfilledResult<PackingExportResult>).value);
+    const partFiles = completed.map((item) => item.file).filter((item): item is Buffer => Buffer.isBuffer(item));
+    const totalPartBytes = partFiles.reduce((sum, file) => sum + file.length, 0);
+    if (totalPartBytes > MAX_PACKING_MERGE_BYTES) {
+      throw new CommandExecutionError(
+        `ERP packing export merged segments exceed ${MAX_PACKING_MERGE_BYTES} bytes; narrow the range or disable sharding`,
+      );
+    }
+    const mergedFile = partFiles.length ? mergeXlsx(partFiles) : null;
+    const totalBoxes = completed.reduce(
+      (sum, item) => sum + (typeof item.boxes === 'number' && Number.isFinite(item.boxes) ? item.boxes : 0),
+      0,
+    );
+    const taskIds = completed.map((item) => String(item.taskId || '')).filter(Boolean);
+    if (output && Buffer.isBuffer(mergedFile)) {
+      await fs.writeFile(output, mergedFile, { flag: 'wx', mode: 0o600 });
+      return {
+        taskId: taskIds[0] || '',
+        taskIds,
+        query,
+        boxes: totalBoxes,
+        parts: completed.length,
+        output,
+        outputPath: output,
+        bytes: mergedFile.length,
+      };
+    }
+    if (output) {
+      return {
+        taskId: taskIds[0] || '',
+        taskIds,
+        query,
+        boxes: totalBoxes,
+        parts: completed.length,
+        output: null,
+        outputPath: null,
+        bytes: 0,
+      };
+    }
+    return {
+      taskId: taskIds[0] || '',
+      taskIds,
+      query,
+      boxes: totalBoxes,
+      parts: completed.length,
+      file: mergedFile,
+    };
   }
   const token = await resolveToken({ ...options, signal: effectiveSignal });
   const listing = await packingOrderList({

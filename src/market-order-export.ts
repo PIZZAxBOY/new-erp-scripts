@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { z } from 'zod';
 import {
   ArgumentError,
@@ -16,11 +15,16 @@ import {
 } from './shared.ts';
 import { enumValue, selectionValue } from './query.ts';
 import { normalizeDateTime } from './sales-volume-ranking.ts';
+import type { ErpAccountPool } from './account-pool.ts';
+import { ensureOutputPathAvailable, resolveExportOutputPath } from './export-center.ts';
+import { splitTimeRange } from './sales-account-pool.ts';
+import { mergeXlsx } from './xlsx-merge.ts';
 
 const EXPORT_ROUTE = '/marketing/market-order/export';
 const DOWNLOAD_CENTER_ROUTE = '/settings/download-center/index';
 const DOWNLOAD_FILE_ROUTE = '/settings/download-center/download-file';
 const BUSY_PATTERN = /已存在(?:下载)?任务|请勿重复/;
+const MAX_MARKET_ORDER_MERGE_BYTES = 128 * 1024 * 1024;
 
 export type ExportFieldGroup =
   | 'basic'
@@ -155,6 +159,7 @@ export interface MarketOrderExportProgress {
   stage: 'submitting' | 'waiting' | 'downloading';
   taskId: string;
   status: string;
+  phase?: string;
 }
 
 export interface MarketOrderExportOptions extends AuthTokenArgs {
@@ -169,8 +174,13 @@ export interface MarketOrderExportOptions extends AuthTokenArgs {
   mergeCells?: boolean;
   fields?: string[] | GroupedExportFieldsInput;
   pollMs?: number;
+  pollIntervalMs?: number;
   timeoutMs?: number;
   output?: string;
+  outputPath?: string;
+  pool?: ErpAccountPool;
+  singleAccountDays?: number;
+  beforeSubmit?: () => void | Promise<void>;
   onProgress?: (progress: MarketOrderExportProgress) => unknown | Promise<unknown>;
 }
 
@@ -188,10 +198,13 @@ export interface MarketOrderDownloadCenterTask {
 
 export interface MarketOrderExportResult {
   taskId: string;
+  taskIds?: string[];
+  parts?: number;
   query: Record<string, string>;
   fields: GroupedExportFields;
   mergeCells: boolean;
   output?: string;
+  outputPath?: string;
   bytes?: number;
   file?: Uint8Array;
 }
@@ -466,16 +479,106 @@ async function fetchTasks(
 
 export async function main(options: MarketOrderExportOptions = {}): Promise<MarketOrderExportResult> {
   const request = buildExportRequest(options);
-  const pollMs = positiveInteger(options.pollMs, 3000, 'pollMs');
+  const pollMs = positiveInteger(options.pollIntervalMs ?? options.pollMs, 3000, 'pollMs');
   const timeoutMs = positiveInteger(options.timeoutMs, 20 * 60_000, 'timeoutMs');
-  const output = options.output ? path.resolve(requiredString(options.output, 'output')) : null;
+  const output = resolveExportOutputPath(options);
   if (output) {
-    try {
-      await fs.access(output);
-      throw new ArgumentError(`output already exists: ${output}`);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    await ensureOutputPathAvailable(output);
+  }
+
+  if (options.pool) {
+    const pool = options.pool;
+    const poolSessions = await pool.sessions(options.signal);
+    const shardCap = Math.min(poolSessions.length, pool.maxParallelExports);
+
+    // Only shard across closed time intervals when mergeCells === false; mergeCells === true preserves Excel merged cells on one account.
+    if (!request.mergeCells && shardCap >= 2) {
+      const ranges = splitTimeRange(request.start, request.end, shardCap, options.singleAccountDays ?? 1);
+      if (ranges.length >= 2) {
+        const segmentResults = await Promise.allSettled(
+          ranges.map((range, index) =>
+            pool.runExport(
+              ({ beforeSubmit }) =>
+                main({
+                  ...options,
+                  startDate: range.start,
+                  endDate: range.end,
+                  pool: undefined,
+                  token: undefined,
+                  output: undefined,
+                  outputPath: undefined,
+                  beforeSubmit,
+                  onProgress: (progress) =>
+                    options.onProgress?.({
+                      ...progress,
+                      phase: `part ${index + 1}/${ranges.length}`,
+                    }),
+                }),
+              { signal: options.signal },
+            ),
+          ),
+        );
+        const failed = segmentResults.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+        if (failed) {
+          throw new CommandExecutionError(
+            `Account pool: a market order export segment failed; no partial export returned (${redactSensitiveText(
+              failed.reason instanceof Error ? failed.reason.message : String(failed.reason),
+            )})`,
+          );
+        }
+        const completed = segmentResults.map((item) => (item as PromiseFulfilledResult<MarketOrderExportResult>).value);
+        const partFiles = completed
+          .map((item) => item.file)
+          .filter((item): item is Uint8Array => item instanceof Uint8Array)
+          .map((item) => (Buffer.isBuffer(item) ? item : Buffer.from(item)));
+        const totalPartBytes = partFiles.reduce((sum, file) => sum + file.length, 0);
+        if (totalPartBytes > MAX_MARKET_ORDER_MERGE_BYTES) {
+          throw new CommandExecutionError(
+            `ERP market order export merged segments exceed ${MAX_MARKET_ORDER_MERGE_BYTES} bytes; narrow the date range`,
+          );
+        }
+        const merged = mergeXlsx(partFiles);
+        if (!merged) {
+          throw new CommandExecutionError('ERP market order export merge produced no workbook');
+        }
+        const taskIds = completed.map((item) => String(item.taskId)).filter(Boolean);
+        if (output) {
+          await fs.writeFile(output, merged, { flag: 'wx', mode: 0o600 });
+          return {
+            taskId: taskIds[0] || '',
+            taskIds,
+            parts: completed.length,
+            query: request.searchParams,
+            fields: request.fields,
+            mergeCells: request.mergeCells,
+            output,
+            outputPath: output,
+            bytes: merged.length,
+          };
+        }
+        return {
+          taskId: taskIds[0] || '',
+          taskIds,
+          parts: completed.length,
+          query: request.searchParams,
+          fields: request.fields,
+          mergeCells: request.mergeCells,
+          file: merged,
+          bytes: merged.length,
+        };
+      }
     }
+
+    return pool.runExport(
+      ({ beforeSubmit }) =>
+        main({
+          ...options,
+          pool: undefined,
+          token: undefined,
+          beforeSubmit,
+        }),
+      { signal: options.signal },
+    );
   }
 
   const token = await resolveToken(options);
@@ -495,6 +598,7 @@ export async function main(options: MarketOrderExportOptions = {}): Promise<Mark
 
   await progress('submitting');
   const previous = new Set((await fetchTasks(token, remaining(), signal)).map((row) => String(row.id)));
+  await options.beforeSubmit?.();
 
   try {
     const submitted = await requestJson(urlFor(EXPORT_ROUTE), {

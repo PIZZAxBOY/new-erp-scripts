@@ -20,6 +20,7 @@ import { main as salesVolumeExportMain } from './sales-volume-export.ts';
 import { main as supplyEvidenceMain } from './supply-evidence.ts';
 import { main as stockingAssemblyInboundMain } from './stocking-assembly-inbound.ts';
 import erpClient from './shared.ts';
+import { createAccountPool } from './account-pool.ts';
 import { main as packingOrderListMain, pages as packingOrderPagesFn } from './packing-order-list.ts';
 import { main as packingDetailExportMain } from './packing-detail-export.ts';
 import { main as packingDetailMain } from './packing-detail.ts';
@@ -38,6 +39,17 @@ import {
 } from './material-unfinished-purchase-list.ts';
 
 export type {
+  AccountPoolCredential,
+  AccountPoolSession,
+  CreateAccountPoolOptions,
+  ErpAccountPool,
+  ExportLease,
+  ExportLeaseContext,
+  PasswordAccountCredential,
+  RunExportOptions,
+  TokenAccountCredential,
+} from './account-pool.ts';
+export type {
   DownloadCenterExportOptions,
   DownloadCenterExportProgress,
   DownloadCenterTaskRow,
@@ -53,8 +65,16 @@ export type {
 export type { ExportOuterPackagesOptions } from './outer-package-export.ts';
 export type { ExportPackingFreezeOptions } from './packing-freeze-export.ts';
 export type { ExportProductDeclarationArchiveOptions } from './product-declaration-archive-export.ts';
+export type { PackingDetailExportOptions, PackingExportResult, PackingSplitBy } from './packing-detail-export.ts';
+export type { MarketOrderExportOptions, MarketOrderExportResult } from './market-order-export.ts';
+export type { SalesVolumeExportOptions, SalesVolumeExportSummary } from './sales-volume-export.ts';
+export type { SalesVolumeRankingOptions } from './sales-volume-ranking.ts';
 export type { ProductUnfinishedPurchaseListOptions } from './product-unfinished-purchase-list.ts';
 export type { MaterialUnfinishedPurchaseListOptions } from './material-unfinished-purchase-list.ts';
+export type { QueryDataOptions, QueryPageResult, QueryPagesOptions } from './query.ts';
+export type { GameProductBatchOptions } from './game-product-batch.ts';
+export type { ProductImagesOptions } from './product-images.ts';
+export type { SupplyEvidenceOptions } from './supply-evidence.ts';
 
 export const catalogList = catalogListMain;
 export const marketOrderList = marketOrderListMain;
@@ -70,7 +90,7 @@ export const salesVolumeRanking = salesVolumeRankingMain;
 export const salesVolumeExport = salesVolumeExportMain;
 export const supplyEvidence = supplyEvidenceMain;
 export const stockingAssemblyInbound = stockingAssemblyInboundMain;
-export { erpClient };
+export { erpClient, createAccountPool };
 export const packingOrderList = packingOrderListMain;
 export const packingOrderPages = packingOrderPagesFn;
 export const packingDetail = packingDetailMain;

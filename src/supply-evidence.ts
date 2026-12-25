@@ -4,8 +4,9 @@ import {
   resolveToken,
   positiveInteger,
   requiredString,
+  withErpContext,
 } from './shared.ts';
-import { queryData, queryList, type ArgSpec, type QueryPagesOptions, type RowRecord } from './query.ts';
+import { mapBounded, queryData, queryList, type ArgSpec, type QueryPagesOptions, type RowRecord } from './query.ts';
 import { normalizeDateTime } from './sales-volume-ranking.ts';
 
 const SOURCES = {
@@ -77,7 +78,9 @@ export async function main(
   const pageSize = positiveInteger(options.pageSize, 20, 'pageSize', 100);
   const maxPages = positiveInteger(options.maxPages, 100, 'maxPages', 1000);
   if (options.fetchAll && page !== 1) throw new ArgumentError('page must be 1 when fetchAll=true');
-  const token = await resolveToken(options);
+  const pool = options.pool;
+  const poolSessions = pool ? await pool.sessions(options.signal) : null;
+  const token = poolSessions ? undefined : await resolveToken(options);
   const query: Record<string, unknown> = { sku };
   if (start && end) {
     const range = `${start.text} & ${end.text}`;
@@ -90,31 +93,54 @@ export async function main(
     query.sku_type = 1;
   }
 
-  const { list: rows } = await queryList(route, query, { ...options, token, page, pageSize, maxPages });
+  const { list: rows } = await queryList(route, query, {
+    ...options,
+    token,
+    page,
+    pageSize,
+    maxPages,
+  });
 
   if (source === 'plan' || source === 'move') {
-    const details: SupplyEvidencePlanDetail[] = [];
-    for (const row of rows) {
-      if (row.id == null || !row.confirmed_no) throw new CommandExecutionError('plan row missing id or confirmed_no');
-      const { data: detail } = await queryData(
-        '/warehouse/sales-plan-order/view-detail',
-        { id: row.id, confirmed_no: row.confirmed_no },
-        { token },
-      );
-      if (!Array.isArray(detail?.data)) throw new CommandExecutionError(`plan ${row.confirmed_no} returned no detail data`);
-      for (const item of (detail.data as RowRecord[]).filter((entry) => String(entry?.sku ?? '').trim() === sku)) {
-        details.push({
-          source,
-          orderId: row.id,
-          confirmedNo: row.confirmed_no,
-          addTime: row.add_time,
-          sku,
-          plannedNum: item.num,
-          detail: item,
-        });
-      }
-    }
-    return details;
+    const scanOffset = pool ? pool.nextScanOffset() : 0;
+    const grouped = await mapBounded(
+      rows,
+      async (row, index, signal) => {
+        if (row.id == null || !row.confirmed_no) throw new CommandExecutionError('plan row missing id or confirmed_no');
+        const fetched = poolSessions
+          ? await withErpContext(
+            { ...poolSessions[(scanOffset + index) % poolSessions.length]!, signal },
+            () =>
+              queryData(
+                '/warehouse/sales-plan-order/view-detail',
+                { id: row.id, confirmed_no: row.confirmed_no },
+                { signal },
+              ),
+          )
+          : await queryData(
+            '/warehouse/sales-plan-order/view-detail',
+            { id: row.id, confirmed_no: row.confirmed_no },
+            { token, signal },
+          );
+        const detail = fetched.data;
+        if (!Array.isArray(detail?.data)) throw new CommandExecutionError(`plan ${row.confirmed_no} returned no detail data`);
+        return (detail.data as RowRecord[])
+          .filter((entry) => String(entry?.sku ?? '').trim() === sku)
+          .map(
+            (item): SupplyEvidencePlanDetail => ({
+              source,
+              orderId: row.id,
+              confirmedNo: row.confirmed_no,
+              addTime: row.add_time,
+              sku,
+              plannedNum: item.num,
+              detail: item,
+            }),
+          );
+      },
+      { concurrency: options.concurrency ?? 4, signal: options.signal, maxConcurrency: 6 },
+    );
+    return grouped.flat();
   }
   if (source === 'cargo') {
     return rows.filter((row) => String((row?.product_info as RowRecord | undefined)?.sku ?? '').trim() === sku);
