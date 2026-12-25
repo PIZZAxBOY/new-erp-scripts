@@ -390,7 +390,18 @@ def wait_for_health(locked, old_state, old_pid, old_commit):
                 assert_live_meta_matches(meta, locked, suffix)
                 health = run_cmd([CURL, "--noproxy", "*", "--max-time", "2", "-fsS", "-H", f"Host: {host}", "-w", "\n%{http_code}", f"http://127.0.0.1:{port}/healthz"])
                 if health.returncode == 0 and health.stdout == '{"ok":true}\n200':
-                    sys.stdout.write(f'Service PID: {pid}\nGET /healthz: HTTP 200 {{"ok":true}}\n')
+                    # Re-verify target, endpoint, and PID after /healthz returns to close in-flight drift windows.
+                    if service.startswith("gui/"):
+                        assert_no_system_drift(sys_plist, service, suffix)
+                    post = run_cmd([LAUNCHCTL, "print", service])
+                    if post.returncode != 0:
+                        continue
+                    post_meta = parse_print(post.stdout)
+                    post_state, post_pid = classify_state(post_meta)
+                    if post_state != "running" or post_pid != pid or (old_state == "running" and post_pid == old_pid):
+                        continue
+                    assert_live_meta_matches(post_meta, locked, suffix)
+                    sys.stdout.write(f'Service PID: {post_pid}\nGET /healthz: HTTP 200 {{"ok":true}}\n')
                     sys.stdout.write(run_cmd(["git", "status", "--short", "--branch"], cwd=repo, ro_git=True).stdout)
                     return
         time.sleep(1)
@@ -425,17 +436,42 @@ def main():
         owner, state = read_lock_owner(locked["lock"])
         if owner != lock_token or state != "handed_off":
             fail(f"Deployment lock {locked['lock']} is not handed off to this session (owner={lock_token}).{rollback_hint(locked['repo'], old_commit_arg)}")
-        resolve_target("restart", overrides, locked, prev_commit=old_commit_arg)
-        res = subprocess.run([SUDO, "/bin/launchctl", "kickstart", "-k", locked["service"]])
-        sys.exit(res.returncode)
+        write_lock_owner(locked["lock"], lock_token, "active")
+        keep_lock = False
+        try:
+            _, cur_state, cur_pid = resolve_target("restart", overrides, locked, prev_commit=old_commit_arg)
+            if (cur_state, cur_pid) != (old_state_arg, old_pid_arg):
+                fail(
+                    f"Service {locked['service']} state changed between prepare and restart "
+                    f"({old_state_arg}/{old_pid_arg or 'none'} -> {cur_state}/{cur_pid or 'none'}); aborting before restart."
+                    f"{rollback_hint(locked['repo'], old_commit_arg)}"
+                )
+            res = subprocess.run([SUDO, "/bin/launchctl", "kickstart", "-k", locked["service"]])
+            if res.returncode != 0:
+                fail(
+                    f"Interactive sudo restart failed or was cancelled (exit {res.returncode}) for {locked['service']}.\n"
+                    f"Code on aster is already at {expected}.{rollback_hint(locked['repo'], old_commit_arg)}\n"
+                    f"Complete the restart manually with:\n  ssh -t aster 'sudo /bin/launchctl kickstart -k {locked['service']}'",
+                    res.returncode,
+                )
+            write_lock_owner(locked["lock"], lock_token, "handed_off")
+            keep_lock = True
+        finally:
+            if not keep_lock:
+                release_lock(locked["lock"], lock_token, require_handed_off=False)
+        return
 
     if phase == "verify":
+        owner, state = read_lock_owner(locked["lock"])
+        if owner != lock_token or state != "handed_off":
+            fail(f"Deployment lock {locked['lock']} is not handed off to verify (owner={lock_token}).{rollback_hint(locked['repo'], old_commit_arg)}")
+        write_lock_owner(locked["lock"], lock_token, "active")
         try:
             if os.getuid() != locked["uid"]:
                 fail(f"Remote UID changed from {locked['uid']} to {os.getuid()}.{rollback_hint(locked['repo'], old_commit_arg)}")
             wait_for_health(locked, old_state_arg, old_pid_arg, old_commit_arg)
         finally:
-            release_lock(locked["lock"], lock_token, require_handed_off=True)
+            release_lock(locked["lock"], lock_token, require_handed_off=False)
         return
 
     if phase not in ("deploy", "prepare"):
@@ -600,8 +636,22 @@ while IFS='=' read -r k v; do
   esac
 done <<<"$prepare_out"
 
-if [[ $prep_handoff != ready || -z $prep_old_commit || ( $prep_old_state != running && $prep_old_state != confirmed_stopped ) ]]; then
+if [[ $prep_handoff != ready || -z $prep_old_commit ]]; then
   printf 'Remote prepare handoff was incomplete; deployment lock (owner %s) was NOT removed automatically. Verify no deploy process is active on aster before inspecting the checkout and lock.\n' "$lock_token" >&2
+  exit 1
+fi
+if [[ $prep_old_state == running ]]; then
+  if [[ ! $prep_old_pid =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Remote prepare handoff reported running without a valid PID; deployment lock (owner %s) was NOT removed automatically.\n' "$lock_token" >&2
+    exit 1
+  fi
+elif [[ $prep_old_state == confirmed_stopped ]]; then
+  if [[ -n $prep_old_pid ]]; then
+    printf 'Remote prepare handoff reported confirmed_stopped with unexpected PID %s; deployment lock (owner %s) was NOT removed automatically.\n' "$prep_old_pid" "$lock_token" >&2
+    exit 1
+  fi
+else
+  printf 'Remote prepare handoff reported unexpected state %s; deployment lock (owner %s) was NOT removed automatically.\n' "${prep_old_state:-<empty>}" "$lock_token" >&2
   exit 1
 fi
 need_remote_unlock=1
@@ -611,13 +661,23 @@ restart_cmd="/usr/bin/python3 -c $(shell_quote "$REMOTE_PY")"
 for arg in restart "$expected" "$ov_repo" "$ov_bun" "$ov_cfg" "$lock_token" "$locked_json" "$prep_old_state" "$prep_old_pid" "$prep_old_commit"; do
   restart_cmd+=" $(shell_quote "$arg")"
 done
+# Pause local auto-unlock while remote restart owns the active lock.
+need_remote_unlock=0
 restart_rc=0
 ssh -t -o BatchMode=yes aster "$restart_cmd" || restart_rc=$?
 if [[ $restart_rc -ne 0 ]]; then
-  printf 'Interactive restart failed or was cancelled (exit %s) for %s.\nCode on aster is already at %s (Previous commit: %s).\nComplete the restart manually with:\n  ssh -t aster '\''sudo /bin/launchctl kickstart -k %s'\''\n' \
-    "$restart_rc" "$remote_service" "$expected" "$prep_old_commit" "$remote_service" >&2
+  if [[ $restart_rc -eq 255 ]]; then
+    printf 'SSH connection dropped during interactive restart (exit 255). Remote restart may still be running; deployment lock (owner %s) was NOT removed automatically. Verify no deploy process is active and inspect %s on aster before retrying.\n' "$lock_token" "$remote_service" >&2
+  fi
   exit "$restart_rc"
 fi
 
-run_remote verify "$expected" "$ov_repo" "$ov_bun" "$ov_cfg" "$lock_token" "$locked_json" "$prep_old_state" "$prep_old_pid" "$prep_old_commit"
 need_remote_unlock=0
+verify_rc=0
+run_remote verify "$expected" "$ov_repo" "$ov_bun" "$ov_cfg" "$lock_token" "$locked_json" "$prep_old_state" "$prep_old_pid" "$prep_old_commit" || verify_rc=$?
+if [[ $verify_rc -ne 0 ]]; then
+  if [[ $verify_rc -eq 255 ]]; then
+    printf 'SSH connection dropped during health verification (exit 255). Deployment lock (owner %s) was NOT removed automatically. Verify %s and lock status on aster.\n' "$lock_token" "$remote_service" >&2
+  fi
+  exit "$verify_rc"
+fi

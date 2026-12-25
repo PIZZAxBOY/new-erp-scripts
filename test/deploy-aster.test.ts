@@ -118,8 +118,11 @@ interface HarnessOptions {
   switchRepoToBBeforeInteractiveRestart?: boolean;
   changeConfigPortDuringInstallTo?: number;
   changeConfigPortBeforeVerifyTo?: number;
+  changeConfigPortDuringCurlTo?: number;
+  changePidBeforeInteractiveRestartTo?: string;
   reacquireLockOnVerifyTimeout?: boolean;
   disconnectPrepareWhileActive?: boolean;
+  disconnectRestartWhileActive?: boolean;
   port?: number;
   publicHost?: string;
 }
@@ -144,6 +147,7 @@ interface Harness {
   guiPidFile: string;
   prepareReleaseFlagFile: string;
   prepareStartedFlagFile: string;
+  bgDoneFlagFile: string;
   env: NodeJS.ProcessEnv;
 }
 
@@ -223,6 +227,7 @@ function createHarness(options: HarnessOptions): Harness {
   fs.writeFileSync(activeRepoFile, remoteRepo);
   const prepareReleaseFlagFile = path.join(stateDir, 'prepare.release');
   const prepareStartedFlagFile = path.join(stateDir, 'prepare.started');
+  const bgDoneFlagFile = path.join(stateDir, 'bg.done');
 
   const systemLoadedFile = path.join(stateDir, 'system.loaded');
   const guiLoadedFile = path.join(stateDir, 'gui.loaded');
@@ -389,6 +394,13 @@ if [[ $sub == print ]]; then
 fi
 if [[ $sub == kill || $sub == kickstart ]]; then
   svc=\${@: -1}
+  if [[ ${options.disconnectRestartWhileActive ? '1' : '0'} -eq 1 && $sub == kickstart && ! -f ${JSON.stringify(prepareStartedFlagFile)} ]]; then
+    printf 'started\n' > ${JSON.stringify(prepareStartedFlagFile)}
+    for _ in $(seq 1 60); do
+      [[ -f ${JSON.stringify(prepareReleaseFlagFile)} ]] && break
+      sleep 0.05
+    done
+  fi
   if [[ ${options.keepSamePidOnRestart ? '1' : '0'} -eq 1 ]]; then
     exit 0
   fi
@@ -478,6 +490,9 @@ for arg in "$@"; do
   [[ $arg == "$expected_url" ]] && seen_url=1
 done
 if [[ $seen_host -eq 1 && $seen_url -eq 1 ]]; then
+  if [[ ${options.changeConfigPortDuringCurlTo ?? 0} -gt 0 ]]; then
+    printf '{"port":%s,"publicUrl":"https://%s/mcp"}\n' ${options.changeConfigPortDuringCurlTo ?? 0} ${JSON.stringify(publicHost)} > ${JSON.stringify(configPath)}
+  fi
   printf '{"ok":true}\n200'
   exit 0
 fi
@@ -518,15 +533,26 @@ fi
 if [[ ${options.switchRepoToBBeforeInteractiveRestart ? '1' : '0'} -eq 1 && $cmd == *"'restart'"* ]]; then
   printf '%s' ${JSON.stringify(remoteRepoB)} > ${JSON.stringify(activeRepoFile)}
 fi
+if [[ -n ${JSON.stringify(options.changePidBeforeInteractiveRestartTo ?? '')} && $cmd == *"'restart'"* ]]; then
+  printf '%s' ${JSON.stringify(options.changePidBeforeInteractiveRestartTo ?? '')} > ${JSON.stringify(systemPidFile)}
+fi
 if [[ ${options.changeConfigPortBeforeVerifyTo ?? 0} -gt 0 && $cmd == *"'verify'"* ]]; then
   printf '{"port":%s,"publicUrl":"https://%s/mcp"}\n' ${options.changeConfigPortBeforeVerifyTo ?? 0} ${JSON.stringify(publicHost)} > ${JSON.stringify(configPath)}
 fi
 
-# Simulate SSH transport drop (exit 255) while remote prepare continues running in background.
+# Simulate SSH transport drop (exit 255) while remote prepare or restart continues running in background.
 if [[ ${options.disconnectPrepareWhileActive ? '1' : '0'} -eq 1 && $cmd == *"'prepare'"* && ! -f ${JSON.stringify(prepareStartedFlagFile)} ]]; then
   tmp_py=$(mktemp ${JSON.stringify(path.join(stateDir, 'bg-py.XXXXXX'))})
   cat > "$tmp_py"
-  (/bin/bash -c "$cmd" < "$tmp_py"; rm -f "$tmp_py") </dev/null >/dev/null 2>&1 &
+  (/bin/bash -c "$cmd" < "$tmp_py"; rm -f "$tmp_py"; printf 'done\n' > ${JSON.stringify(bgDoneFlagFile)}) </dev/null >/dev/null 2>&1 &
+  for _ in $(seq 1 40); do
+    [[ -f ${JSON.stringify(prepareStartedFlagFile)} ]] && break
+    sleep 0.05
+  done
+  exit 255
+fi
+if [[ ${options.disconnectRestartWhileActive ? '1' : '0'} -eq 1 && $cmd == *"'restart'"* && ! -f ${JSON.stringify(prepareStartedFlagFile)} ]]; then
+  (/bin/bash -c "$cmd"; printf 'done\n' > ${JSON.stringify(bgDoneFlagFile)}) </dev/null >/dev/null 2>&1 &
   for _ in $(seq 1 40); do
     [[ -f ${JSON.stringify(prepareStartedFlagFile)} ]] && break
     sleep 0.05
@@ -549,6 +575,7 @@ exit "$rc"
     root, originRepo, localRepo, remoteHome, remoteRepo, remoteRepoB, remoteAppRoot, remoteLock,
     remoteConfig: configPath, commit1, commit2, sshLogFile, launchctlLogFile,
     sudoLogFile, bunLogFile, systemPidFile, guiPidFile, prepareReleaseFlagFile, prepareStartedFlagFile,
+    bgDoneFlagFile,
     env: { ...process.env, PATH: `${fakeLocalBin}:${process.env.PATH || ''}` },
   };
 }
@@ -782,8 +809,21 @@ describe('ops/deploy-aster.sh', () => {
     expect(ttyRes2.status).toBe(1);
     expect(ttyRes2.output).toContain('Target metadata drifted');
     expect(ttyRes2.output).toContain(`Previous commit: ${ttyRestartDrift.commit1}`);
+    expect(ttyRes2.output).not.toContain('Complete the restart manually');
     expect(fs.readFileSync(ttyRestartDrift.launchctlLogFile, 'utf8')).not.toContain('kickstart');
     expect(fs.existsSync(ttyRestartDrift.remoteLock)).toBe(false);
+
+    // 3b. Interactive TTY path: PID changes between prepare and restart -> aborts before sudo without kickstart hint.
+    const ttyPidDrift = createHarness({
+      domain: 'system',
+      changePidBeforeInteractiveRestartTo: '69999',
+    });
+    const ttyResPid = runDeployInPty(ttyPidDrift);
+    expect(ttyResPid.status).toBe(1);
+    expect(ttyResPid.output).toContain('state changed between prepare and restart');
+    expect(ttyResPid.output).not.toContain('Complete the restart manually');
+    expect(fs.readFileSync(ttyPidDrift.launchctlLogFile, 'utf8')).not.toContain('kickstart');
+    expect(fs.existsSync(ttyPidDrift.remoteLock)).toBe(false);
 
     // 4. GUI path: system/ appears during bun install -> zero SIGTERM sent to gui/.
     const guiInstallDrift = createHarness({
@@ -822,7 +862,17 @@ describe('ops/deploy-aster.sh', () => {
     expect(res2.status).toBe(1);
     expect(res2.output).toContain('config endpoint drifted');
     expect(fs.existsSync(beforeVerify.remoteLock)).toBe(false);
-  }, 15_000);
+
+    // Port changed IN-FLIGHT during curl /healthz (18443 -> 19001): post-curl re-check must reject it.
+    const duringCurl = createHarness({
+      domain: 'system',
+      changeConfigPortDuringCurlTo: 19001,
+    });
+    const res3 = runDeployInPty(duringCurl);
+    expect(res3.status).toBe(1);
+    expect(res3.output).toContain('config endpoint drifted');
+    expect(fs.existsSync(duringCurl.remoteLock)).toBe(false);
+  }, 20_000);
 
   // --- Round-2 P1 #2: Lock handoff boundary on prepare SSH disconnect (255) ---
   it('R2-P1-2: keeps remote lock intact on prepare SSH disconnect (255) while remote install is active, blocking overlapping retry', () => {
@@ -836,19 +886,59 @@ describe('ops/deploy-aster.sh', () => {
       const first = runDeployInPty(harness);
       expect(first.status).toBe(255);
       expect(first.output).toContain('was NOT removed automatically');
-      // Remote prepare process is still active and holding the lock with state=active.
       expect(fs.existsSync(harness.remoteLock)).toBe(true);
       const ownerLines = fs.readFileSync(path.join(harness.remoteLock, 'owner'), 'utf8').trim().split('\n');
       expect(ownerLines[1]).toBe('active');
 
-      // An immediate retry MUST be blocked by the lock (no concurrent install or restart).
       const retry = runDeployInPty(harness);
       expect(retry.status).toBe(1);
       expect(retry.output).toContain('Cannot acquire deployment lock');
       expect(fs.existsSync(harness.remoteLock)).toBe(true);
     } finally {
       fs.writeFileSync(harness.prepareReleaseFlagFile, 'go\n');
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(harness.bgDoneFlagFile) && Date.now() < deadline) {
+        Bun.sleepSync(50);
+      }
     }
+    const finalOwner = fs.readFileSync(path.join(harness.remoteLock, 'owner'), 'utf8').trim().split('\n');
+    expect(finalOwner[1]).toBe('handed_off');
+  }, 15_000);
+
+  // --- Round-3 P1: Lock protection on interactive restart SSH disconnect (255) ---
+  it('R3-P1: keeps remote lock active on interactive restart SSH disconnect (255) while remote restart is running, blocking concurrent deploy', () => {
+    const harness = createHarness({
+      domain: 'system',
+      disconnectRestartWhileActive: true,
+    });
+
+    try {
+      const first = runDeployInPty(harness);
+      expect(first.status).toBe(255);
+      expect(first.output).toContain('SSH connection dropped during interactive restart');
+      expect(first.output).toContain('was NOT removed automatically');
+      expect(fs.existsSync(harness.remoteLock)).toBe(true);
+      const ownerLines = fs.readFileSync(path.join(harness.remoteLock, 'owner'), 'utf8').trim().split('\n');
+      expect(ownerLines[1]).toBe('active');
+
+      // Immediate second deploy MUST be blocked by lock (zero concurrent kickstart).
+      const retry = runDeployInPty(harness);
+      expect(retry.status).toBe(1);
+      expect(retry.output).toContain('Cannot acquire deployment lock');
+      const kickstarts = fs
+        .readFileSync(harness.launchctlLogFile, 'utf8')
+        .split('\n')
+        .filter((line) => line.startsWith('kickstart '));
+      expect(kickstarts.length).toBe(1);
+    } finally {
+      fs.writeFileSync(harness.prepareReleaseFlagFile, 'go\n');
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(harness.bgDoneFlagFile) && Date.now() < deadline) {
+        Bun.sleepSync(50);
+      }
+    }
+    const finalOwner = fs.readFileSync(path.join(harness.remoteLock, 'owner'), 'utf8').trim().split('\n');
+    expect(finalOwner[1]).toBe('handed_off');
   }, 15_000);
 
   // --- Override conflicts & strict Bun entrypoint parsing (same-fixture trailing-arg proof!) ---
@@ -991,6 +1081,8 @@ describe('ops/deploy-aster.sh', () => {
     const exit42 = createHarness({ domain: 'system', interactiveSudoExitCode: 42 });
     const res42 = runDeployInPty(exit42);
     expect(res42.status).toBe(42);
+    expect(res42.output).toContain('Complete the restart manually');
+    expect(res42.output).toContain(`Previous commit: ${exit42.commit1}`);
     expect(fs.existsSync(exit42.remoteLock)).toBe(false);
 
     const contended = createHarness({ domain: 'system' });
