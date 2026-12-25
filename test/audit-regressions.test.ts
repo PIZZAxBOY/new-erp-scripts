@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'bun:test';
 import shared from '../src/shared.ts';
 import * as api from '../src/index.ts';
+import { writeTable } from '../src/xlsx-merge.ts';
 import { matchingTask } from '../src/sales-volume-export.ts';
 import { summarize } from '../src/stocking-assembly-inbound.ts';
 
@@ -423,12 +424,15 @@ test('product and packaging exports use configured tokens, reject ambiguity and 
     let polls = 0;
     let expectedToken = '';
     const downloads: Array<string | null> = [];
+    const sampleXlsx = writeTable([['sku', 'price'], ['DEMO-SKU', '1']]);
     const task = (id: string, status = '3') => ({
       id,
       status,
       route_url: route.slice(1),
       field_selects: '{"basic":["sku","name_cn","price"]}',
-      add_condition: '{"flow_status":"2"}',
+      add_condition: route.includes('outer-package')
+        ? '{"flow_status":"2"}'
+        : '{"data_range_type":"1","inventory_display_mode":"1","export_data_type":"1"}',
     });
 
     globalThis.fetch = (async (input: string | URL | Request, options?: RequestInit) => {
@@ -451,7 +455,7 @@ test('product and packaging exports use configured tokens, reject ambiguity and 
       }
       assert.equal(current, '/settings/download-center/download-file');
       downloads.push(url.searchParams.get('id'));
-      return new Response('PKsample', { headers: { 'content-disposition': 'attachment' } });
+      return new Response(new Uint8Array(sampleXlsx), { headers: { 'content-disposition': 'attachment' } });
     }) as unknown as typeof fetch;
 
     const exportCases: Array<{
@@ -573,11 +577,13 @@ test('all export downloads refuse cross-origin redirects', async () => {
                 add_condition: JSON.stringify(
                   exportRoute.includes('outer-package')
                     ? { flow_status: '2' }
-                    : exportRoute.includes('packing-order')
-                      ? query
-                      : exportRoute.includes('market-order')
-                        ? marketOrderPayload
-                        : { params },
+                    : exportRoute.includes('game-product-list')
+                      ? { data_range_type: '1', inventory_display_mode: '1', export_data_type: '1' }
+                      : exportRoute.includes('packing-order/down-packing-detail')
+                        ? query
+                        : exportRoute.includes('market-order')
+                          ? marketOrderPayload
+                          : { params },
                 ),
                 start_date: start,
                 end_date: end,
@@ -630,6 +636,14 @@ test('all export downloads refuse cross-origin redirects', async () => {
           endDate: '2026-01-31',
           fields: ['id', 'transaction_id', 'sku_str'],
         }),
+      },
+      {
+        route: '/warehouse/packing-order/down-freeze',
+        run: () => api.exportPackingFreeze({ token: 'fake-audit-token' }),
+      },
+      {
+        route: '/products/product-declare-archive/export',
+        run: () => api.exportProductDeclarationArchive({ token: 'fake-audit-token' }),
       },
     ];
     for (const { route, run } of redirectCases) {
@@ -715,11 +729,13 @@ test('all export polls abort within the remaining deadline instead of waiting a 
               add_condition: JSON.stringify(
                 route === '/statistics/sales-volume/download-list'
                   ? { params }
-                  : route.includes('packing-order')
-                    ? packing
-                    : route.includes('market-order')
-                      ? marketOrderPayload
-                      : { flow_status: '2' },
+                  : route.includes('game-product-list')
+                    ? { data_range_type: '1', inventory_display_mode: '1', export_data_type: '1' }
+                    : route.includes('packing-order/down-packing-detail')
+                      ? packing
+                      : route.includes('market-order')
+                        ? marketOrderPayload
+                        : { flow_status: '2' },
               ),
             },
           ],
@@ -775,6 +791,14 @@ test('all export polls abort within the remaining deadline instead of waiting a 
           endDate: '2026-01-31',
           fields: ['id', 'transaction_id', 'sku_str'],
         }),
+      },
+      {
+        exportRoute: '/warehouse/packing-order/down-freeze',
+        run: () => api.exportPackingFreeze({ token: 'fake-token' }),
+      },
+      {
+        exportRoute: '/products/product-declare-archive/export',
+        run: () => api.exportProductDeclarationArchive({ token: 'fake-token' }),
       },
     ];
 

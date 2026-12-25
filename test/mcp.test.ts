@@ -203,8 +203,8 @@ test('discovery covers every business capability and helpers without loading log
   const client = await memoryClient(after);
   const discovered = payload(await client.callTool({ name: 'erp_discover', arguments: {} }));
   const operations = discovered.operations as Array<{ name: string }>;
-  assert.equal(operations.filter((operation) => !operation.name.includes('.')).length, 29);
-  assert.equal(operations.length, 38);
+  assert.equal(operations.filter((operation) => !operation.name.includes('.')).length, 35);
+  assert.equal(operations.length, 44);
   for (const operation of operations) {
     const description = payload(await client.callTool({ name: 'erp_discover', arguments: { operation: operation.name } }));
     const inputSchema = description.inputSchema as { additionalProperties?: boolean; properties: Record<string, unknown> };

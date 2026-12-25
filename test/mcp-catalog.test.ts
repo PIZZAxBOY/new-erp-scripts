@@ -12,6 +12,7 @@ import {
 } from '../src/mcp-catalog.ts';
 import type { ArgSpec } from '../src/query.ts';
 import { erpClient } from '../src/shared.ts';
+import { writeTable } from '../src/xlsx-merge.ts';
 
 type Cleanup = () => void | Promise<void>;
 
@@ -70,6 +71,10 @@ const business: ReadonlyArray<readonly [string, string, OperationEffect, string,
   ['logistics_channel_list', '查询物流渠道与运输方式', 'read', 'logistics-channel-list.ts'],
   ['product_declaration_list', '查询商品申报主数据', 'read', 'product-declaration-list.ts'],
   ['erp_options', '读取实时仓库、状态等枚举', 'read', 'erp-options.ts'],
+  ['product_unfinished_purchase_list', '查询成品采购未完成列表', 'read', 'product-unfinished-purchase-list.ts'],
+  ['product_unfinished_purchase_pages', '逐页读取成品采购未完成记录并输出 NDJSON', 'stream', 'product-unfinished-purchase-list.ts', 'pages'],
+  ['material_unfinished_purchase_list', '查询素材采购未完成列表', 'read', 'material-unfinished-purchase-list.ts'],
+  ['material_unfinished_purchase_pages', '逐页读取素材采购未完成记录并输出 NDJSON', 'stream', 'material-unfinished-purchase-list.ts', 'pages'],
 ];
 
 const apiOperations: ReadonlyArray<readonly [string, string, OperationEffect]> = [
@@ -79,6 +84,8 @@ const apiOperations: ReadonlyArray<readonly [string, string, OperationEffect]> =
 
 const schemaOperations: ReadonlyArray<readonly [string, string, OperationEffect, string]> = [
   ['market_order_export', '异步导出市场订单（测评订单）XLSX；时间范围必填，支持字段分组与单元格合并控制', 'export', 'market-order-export.ts'],
+  ['export_packing_freeze', '导出调库冻结 XLSX', 'export', 'packing-freeze-export.ts'],
+  ['export_product_declaration_archive', '导出商品申报归档 XLSX', 'export', 'product-declaration-archive-export.ts'],
 ];
 
 interface JsonSchemaProperties {
@@ -162,7 +169,7 @@ test('all MCP schemas preserve every business argument primitive, default and om
   for (const [name, , effect, script] of business) {
     const operation = await getOperation(name);
     const mod = (await import(`../src/${script}`)) as { args: ArgSpec[] };
-    const args = mod.args.filter((arg) => !hidden.has(arg.name) && !(name === 'packing_order_pages' && arg.name === 'fetchAll'));
+    const args = mod.args.filter((arg) => !hidden.has(arg.name) && !(effect === 'stream' && arg.name === 'fetchAll'));
     const expected = Object.fromEntries(args.filter((arg) => arg.default !== undefined).map((arg) => [arg.name, arg.default]));
     assert.deepEqual(operation.schema.parse({}), expected, name);
     const shape = (operation.schema as z.ZodObject<Record<string, z.ZodType>>).shape;
@@ -280,7 +287,7 @@ test('startup and listing load no business code and perform no config/session/ne
     childProcess.spawnSync = () => { throw new Error('unexpected process'); };
 
     const catalog = await import('./src/mcp-catalog.ts');
-    assert.equal(catalog.listOperations().length, 29);
+    assert.equal(catalog.listOperations().length, 35);
     assert.equal(catalog.listOperations('inventory').length, 1);
     assert.deepEqual(loaded, ['mcp-catalog.ts']);
   `;
@@ -379,7 +386,7 @@ test('every MCP adapter invokes its existing callable and only exports receive p
   for (const [name, , , script] of schemaOperations) {
     const operation = await getOperation(name);
     const mod = (await import(`../src/${script}`)) as Record<string, (...args: unknown[]) => unknown>;
-    const sample = { startDate: '2026-12-23', endDate: '2026-12-23' };
+    const sample = name === 'market_order_export' ? { startDate: '2026-12-23', endDate: '2026-12-23' } : {};
     const expected = { ...(operation.schema.parse(sample) as Record<string, unknown>), output: hooks.outputPath, onProgress };
     assert.throws(() => operation.invoke(sample), /outputPath/);
     const result = { original: name };
@@ -490,7 +497,11 @@ test('API export adapters call actual public exports with their intended ERP rou
               status: '3',
               route_url: submitted.route?.slice(1),
               field_selects: JSON.stringify({ basic: submitted.fields }),
-              add_condition: JSON.stringify({ flow_status: submitted.flowStatus }),
+              add_condition: JSON.stringify(
+                submitted.route?.includes('outer-package')
+                  ? { flow_status: submitted.flowStatus }
+                  : { data_range_type: '1', inventory_display_mode: '1', export_data_type: '1' },
+              ),
             }]
             : [],
         },
@@ -508,11 +519,12 @@ test('API export adapters call actual public exports with their intended ERP rou
   });
   after(() => requestSpy.mockRestore());
 
+  const sampleXlsx = writeTable([['sku', 'price'], ['DEMO-SKU', '10']]);
   const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (value: string | URL | Request, options?: RequestInit) => {
     const targetUrl = typeof value === 'string' || value instanceof URL ? String(value) : value.url;
     assert.equal(new URL(targetUrl).searchParams.get('r'), '/settings/download-center/download-file');
     assert.equal(new Headers(options?.headers).get('token'), 'fixture-token');
-    return new Response(Buffer.from('PK-fixture'), { headers: { 'content-disposition': 'attachment; filename=export.xlsx' } });
+    return new Response(new Uint8Array(sampleXlsx), { headers: { 'content-disposition': 'attachment; filename=export.xlsx' } });
   }) as unknown as typeof fetch);
   after(() => fetchSpy.mockRestore());
 

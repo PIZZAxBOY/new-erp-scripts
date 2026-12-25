@@ -17,10 +17,16 @@ const EXPECTED_EXPORTS = [
   'categorySummary',
   'exportGameProducts',
   'exportOuterPackages',
+  'exportPackingFreeze',
+  'exportProductDeclarationArchive',
   'gameProductBatch',
   'gameProductList',
+  'materialUnfinishedPurchaseList',
+  'materialUnfinishedPurchasePages',
   'productDetail',
   'productImages',
+  'productUnfinishedPurchaseList',
+  'productUnfinishedPurchasePages',
   'salesVolumeExport',
   'salesVolumeRanking',
   'erpClient',
@@ -56,7 +62,7 @@ interface TextContentBlock {
 }
 
 test('package retains the stable JavaScript API exports', async () => {
-  assert.equal(EXPECTED_EXPORTS.length, 29);
+  assert.equal(EXPECTED_EXPORTS.length, 35);
   assert.deepEqual(Object.keys(srcApi).sort(), EXPECTED_EXPORTS);
   const packageSpecifier: string = 'new-erp-mcp';
   const api = (await import(packageSpecifier)) as typeof srcApi;
@@ -65,7 +71,7 @@ test('package retains the stable JavaScript API exports', async () => {
   assert.equal(typeof api.erpClient.requestJson, 'function');
 });
 
-test('packed package exposes stdio and HTTP MCP launchers and serves two tools with 29 operations', async () => {
+test('packed package exposes stdio and HTTP MCP launchers and serves two tools with 35 operations', async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'erp-mcp-package-')));
   try {
     const packed = spawnSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], {
@@ -130,8 +136,9 @@ test('packed package exposes stdio and HTTP MCP launchers and serves two tools w
     await fs.writeFile(
       consumerFile,
       [
-        "import { commissionCreate, commissionList, erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking } from 'new-erp-mcp';",
-        'export const checks = [commissionCreate, commissionList, erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, marketOrderExport, salesVolumeRanking];',
+        "import { commissionCreate, commissionList, erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, exportPackingFreeze, exportProductDeclarationArchive, marketOrderExport, materialUnfinishedPurchaseList, materialUnfinishedPurchasePages, productUnfinishedPurchaseList, productUnfinishedPurchasePages, salesVolumeRanking, type DownloadCenterExportProgress, type ExportGameProductsOptions, type ExportOuterPackagesOptions, type ExportPackingFreezeOptions, type ExportProductDeclarationArchiveOptions, type ExportWorkbookBufferResult, type ExportWorkbookFileResult, type ExportWorkbookResult } from 'new-erp-mcp';",
+        'export const checks = [commissionCreate, commissionList, erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, exportPackingFreeze, exportProductDeclarationArchive, marketOrderExport, materialUnfinishedPurchaseList, materialUnfinishedPurchasePages, productUnfinishedPurchaseList, productUnfinishedPurchasePages, salesVolumeRanking];',
+        'export type TypeChecks = [DownloadCenterExportProgress, ExportGameProductsOptions, ExportOuterPackagesOptions, ExportPackingFreezeOptions, ExportProductDeclarationArchiveOptions, ExportWorkbookBufferResult, ExportWorkbookFileResult, ExportWorkbookResult];',
       ].join('\n'),
     );
     await fs.writeFile(
@@ -194,7 +201,7 @@ test('packed package exposes stdio and HTTP MCP launchers and serves two tools w
       const discovery = await client.callTool({ name: 'erp_discover', arguments: {} });
       const discoveryContent = discovery.content as TextContentBlock[];
       const operations = (JSON.parse(discoveryContent[0].text) as { operations: Array<{ name: string }> }).operations;
-      assert.equal(operations.filter(({ name }) => !name.includes('.')).length, 29);
+      assert.equal(operations.filter(({ name }) => !name.includes('.')).length, 35);
       assert.equal(operations.filter(({ name }) => name.includes('.')).length, 9);
 
       const missing = await client.callTool({
