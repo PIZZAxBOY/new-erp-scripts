@@ -16,7 +16,14 @@ import {
 import { checkDuplicateRows, validatePage, type ArgSpec, type RowRecord } from './query.ts';
 import { downloadSalesCsv } from './sales-volume-export.ts';
 import { parseSalesCsv } from './sales-volume-csv.ts';
-import type { PoolDownloadOptions, PoolDownloadResult, SalesExportQuery } from './sales-account-pool.ts';
+import {
+  createPool,
+  type PoolDownloadOptions,
+  type PoolDownloadResult,
+  type SalesExportQuery,
+} from './sales-account-pool.ts';
+import type { ErpAccountPool } from './account-pool.ts';
+import { withErpContext } from './shared.ts';
 
 export { catalogNamesForIds, expandCatalogIds, resolveToken };
 
@@ -61,6 +68,8 @@ export interface SalesVolumeRankingOptions extends AuthTokenArgs {
   fetchAll?: boolean;
   maxPages?: number;
   raw?: boolean;
+  pool?: ErpAccountPool;
+  singleAccountDays?: number;
   onProgress?: (progress: Record<string, unknown>) => unknown | Promise<unknown>;
   loadExport?: (options: PoolDownloadOptions) => Promise<PoolDownloadResult>;
 }
@@ -354,8 +363,21 @@ export async function main(argsValue: SalesVolumeRankingOptions = {}): Promise<S
   if (fetchAll && page !== 1) {
     throw new ArgumentError('page must be 1 when fetchAll=true');
   }
-  const token = await resolveToken(argsValue);
-  const catalogRows = argsValue.catalogId ? await fetchCatalogRows(token) : [];
+  const resolveWithPool = async (): Promise<string> => {
+    if (argsValue.pool) {
+      const session = await argsValue.pool.pickQuerySession(0, argsValue.signal);
+      return withErpContext({ ...session, signal: argsValue.signal }, () => resolveToken({ signal: argsValue.signal }));
+    }
+    return resolveToken(argsValue);
+  };
+  const token = argsValue.pool && source === 'export' && !argsValue.catalogId && !argsValue.loadExport
+    ? ''
+    : await resolveWithPool();
+  const catalogRows = argsValue.catalogId
+    ? argsValue.pool
+      ? await withErpContext(await argsValue.pool.pickQuerySession(0, argsValue.signal), () => fetchCatalogRows(token))
+      : await fetchCatalogRows(token)
+    : [];
   const catalogId = expandCatalogIds(argsValue.catalogId, catalogRows);
   const expectedCatalogNames = catalogNamesForIds(catalogId, catalogRows);
   if (source === 'export') {
@@ -375,9 +397,41 @@ export async function main(argsValue: SalesVolumeRankingOptions = {}): Promise<S
     })) {
       if (value) query[key] = value;
     }
-    const exported: PoolDownloadResult = argsValue.loadExport
-      ? await argsValue.loadExport({ token, query, start: start.text, end: end.text, onProgress: argsValue.onProgress })
-      : await downloadSalesCsv({ token, query, start: start.text, end: end.text, onProgress: argsValue.onProgress });
+    let exported: PoolDownloadResult;
+    if (argsValue.loadExport) {
+      exported = await argsValue.loadExport({
+        token,
+        query,
+        start: start.text,
+        end: end.text,
+        onProgress: argsValue.onProgress,
+      });
+    } else if (argsValue.pool) {
+      const loader = createPool({
+        pool: argsValue.pool,
+        scope: true,
+        singleAccountDays: argsValue.singleAccountDays,
+        download: (downloadOptions) =>
+          downloadSalesCsv({
+            ...downloadOptions,
+            token: downloadOptions.token ?? '',
+            signal: argsValue.signal,
+          }),
+      });
+      exported = await loader(
+        { query, start: start.text, end: end.text, onProgress: argsValue.onProgress },
+        { sort },
+      );
+    } else {
+      exported = await downloadSalesCsv({
+        token,
+        query,
+        start: start.text,
+        end: end.text,
+        signal: argsValue.signal,
+        onProgress: argsValue.onProgress,
+      });
+    }
     const { taskId } = exported;
     await argsValue.onProgress?.({ stage: 'parsing', taskId: String(taskId) });
     const allRows = (exported.rows || parseSalesCsv(exported.file!, { aggregateBy })) as unknown as RowRecord[];

@@ -1,6 +1,6 @@
 {
   "name": "new-erp-mcp",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Local MCP server and JavaScript API for querying new-erp",
   "type": "module",
   "repository": {

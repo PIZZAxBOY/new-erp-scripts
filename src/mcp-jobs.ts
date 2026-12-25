@@ -63,6 +63,7 @@ export interface CreateJobsOptions {
   rootDir?: string;
   getOperation: GetOperationFn;
   waitMs?: number;
+  useExternalExportPool?: boolean;
 }
 
 export interface JobReceipt {
@@ -127,7 +128,12 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<Record<string, 
   return Boolean(value && typeof value === 'object' && typeof (value as Record<PropertyKey, unknown>)[Symbol.asyncIterator] === 'function');
 }
 
-export function createJobs({ rootDir, getOperation, waitMs = 750 }: CreateJobsOptions): JobsManager {
+export function createJobs({
+  rootDir,
+  getOperation,
+  waitMs = 750,
+  useExternalExportPool = false,
+}: CreateJobsOptions): JobsManager {
   if (typeof getOperation !== 'function') throw new TypeError('getOperation is required');
   if (!Number.isFinite(waitMs) || waitMs < 0 || waitMs > 5000) throw new TypeError('waitMs must be between 0 and 5000');
   const store = createStore(rootDir);
@@ -330,7 +336,7 @@ export function createJobs({ rootDir, getOperation, waitMs = 750 }: CreateJobsOp
     let release: (() => Promise<void>) | null | undefined;
     const active = () => !closed && ACTIVE.has(entry.record.state);
     try {
-      if (definition.effect === 'export') release = await exportLock(entry);
+      if (definition.effect === 'export' && !useExternalExportPool) release = await exportLock(entry);
       if (!active()) return;
       entry.record.state = 'running';
       entry.record.updatedAt = new Date().toISOString();

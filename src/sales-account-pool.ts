@@ -1,6 +1,7 @@
 import { withErpContext, CommandExecutionError, type ErpContextInput } from './shared.ts';
 import { normalizeDateTime } from './sales-volume-ranking.ts';
 import { parseSalesCsv, type SalesCsvPeriodRow } from './sales-volume-csv.ts';
+import type { ErpAccountPool } from './account-pool.ts';
 
 export interface SplitRange {
   start: string;
@@ -37,7 +38,8 @@ export interface SplitWorkerContext {
 }
 
 export interface CreateSplitOptions {
-  getSessions: () => Promise<ErpContextInput[]> | ErpContextInput[];
+  pool?: ErpAccountPool;
+  getSessions?: () => Promise<ErpContextInput[]> | ErpContextInput[];
   maxParallelExports?: number;
   singleAccountDays?: number;
   isActive?: () => boolean;
@@ -48,6 +50,7 @@ export interface CreateSplitOptions {
 
 export interface SplitInvocationOptions {
   accounts?: number;
+  signal?: AbortSignal;
 }
 
 export type SplitFunction = <T>(
@@ -235,7 +238,42 @@ export function mergeParts(parts: SalesExportPart[], dimension?: string, aggrega
   });
 }
 
+export function splitTimeRange(
+  start: string,
+  end: string,
+  count: number,
+  singleAccountDays = 1,
+): SplitRange[] {
+  normalizeSingleAccountDays(singleAccountDays);
+  const from = normalizeDateTime(start, 'startDate', false).timestamp;
+  const to = normalizeDateTime(end, 'endDate', true).timestamp;
+  if (to < from || !Number.isSafeInteger(count) || count < 1) {
+    throw invalid('invalid split range or account count');
+  }
+  const totalSeconds = Math.floor((to - from) / 1000) + 1;
+  const singleThresholdSeconds = singleAccountDays * 86_400;
+  if (count === 1 || totalSeconds <= singleThresholdSeconds) {
+    return [{ start: format(from), end: format(to) }];
+  }
+  const minSegmentSeconds = 86_400;
+  const segments = Math.min(count, Math.max(1, Math.floor(totalSeconds / minSegmentSeconds)));
+  if (segments <= 1) {
+    return [{ start: format(from), end: format(to) }];
+  }
+  const boundaries: number[] = [from];
+  for (let i = 1; i < segments; i += 1) {
+    const offsetSeconds = Math.floor((totalSeconds * i) / segments);
+    boundaries.push(from + offsetSeconds * 1000);
+  }
+  boundaries.push(to + 1000);
+  return Array.from({ length: segments }, (_, i) => ({
+    start: format(boundaries[i]!),
+    end: format(boundaries[i + 1]! - 1000),
+  }));
+}
+
 export function createSplit({
+  pool,
   getSessions,
   maxParallelExports,
   singleAccountDays,
@@ -244,11 +282,14 @@ export function createSplit({
   sleep = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
   failureMessage = 'a segment failed; no partial export returned',
 }: CreateSplitOptions): SplitFunction {
-  const concurrency = normalizeParallelExports(maxParallelExports);
+  if (!pool && !getSessions) throw invalid('pool or getSessions is required');
+  const concurrency = normalizeParallelExports(
+    maxParallelExports !== undefined ? maxParallelExports : pool?.maxParallelExports,
+  );
   const smallRangeDays = normalizeSingleAccountDays(singleAccountDays);
   let gate = Promise.resolve();
   let nextSubmit = 0;
-  function beforeSubmit(): Promise<void> {
+  function localBeforeSubmit(): Promise<void> {
     const pending = gate.then(async () => {
       while (now() < nextSubmit) await sleep(nextSubmit - now());
       if (!isActive()) throw invalid('service is shutting down; no new export submitted');
@@ -261,9 +302,32 @@ export function createSplit({
     start: string,
     end: string,
     worker: (context: SplitWorkerContext) => Promise<T> | T,
-    { accounts = 1 }: SplitInvocationOptions = {},
+    { accounts = 1, signal }: SplitInvocationOptions = {},
   ): Promise<T[]> {
-    const sessions = await getSessions();
+    if (pool) {
+      const sessions = await pool.sessions(signal);
+      if (!sessions.length) throw invalid('no ERP account is configured');
+      const count = Math.min(sessions.length, concurrency, pool.maxParallelExports, accounts);
+      const ranges = splitMonths(start, end, count, smallRangeDays);
+      const runWithPool = (range: SplitRange, index: number) =>
+        pool.runExport(
+          async ({ session, beforeSubmit }) =>
+            worker({
+              session,
+              range,
+              index,
+              count: ranges.length,
+              beforeSubmit,
+            }),
+          { signal },
+        );
+      if (ranges.length === 1) return [await runWithPool(ranges[0]!, 0)];
+      const results = await Promise.allSettled(ranges.map(runWithPool));
+      if (results.some((result) => result.status === 'rejected')) throw invalid(failureMessage);
+      return results.map((result) => (result as PromiseFulfilledResult<T>).value);
+    }
+
+    const sessions = await getSessions!();
     if (!sessions.length) throw invalid('no ERP account is configured');
     const count = Math.min(sessions.length, concurrency, accounts);
     const ranges = splitMonths(start, end, count, smallRangeDays);
@@ -274,7 +338,7 @@ export function createSplit({
           range,
           index,
           count: ranges.length,
-          beforeSubmit,
+          beforeSubmit: localBeforeSubmit,
         }),
       );
     if (ranges.length === 1) return [await run(ranges[0], 0)];
@@ -289,6 +353,7 @@ function canSplitSales(query: SalesExportQuery, sort: string): boolean {
 }
 
 export function createPool({
+  pool,
   getSessions,
   scope,
   download,
@@ -302,6 +367,7 @@ export function createPool({
   context?: { sort?: string },
 ) => Promise<PoolDownloadResult> {
   const split = createSplit({
+    pool,
     getSessions,
     maxParallelExports,
     singleAccountDays,

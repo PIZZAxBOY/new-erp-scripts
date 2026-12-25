@@ -15,6 +15,7 @@ const EXPECTED_EXPORTS = [
   'commissionCreate',
   'catalogList',
   'categorySummary',
+  'createAccountPool',
   'exportGameProducts',
   'exportOuterPackages',
   'exportPackingFreeze',
@@ -62,7 +63,7 @@ interface TextContentBlock {
 }
 
 test('package retains the stable JavaScript API exports', async () => {
-  assert.equal(EXPECTED_EXPORTS.length, 35);
+  assert.equal(EXPECTED_EXPORTS.length, 36);
   assert.deepEqual(Object.keys(srcApi).sort(), EXPECTED_EXPORTS);
   const packageSpecifier: string = 'new-erp-mcp';
   const api = (await import(packageSpecifier)) as typeof srcApi;
@@ -136,9 +137,9 @@ test('packed package exposes stdio and HTTP MCP launchers and serves two tools w
     await fs.writeFile(
       consumerFile,
       [
-        "import { commissionCreate, commissionList, erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, exportPackingFreeze, exportProductDeclarationArchive, marketOrderExport, materialUnfinishedPurchaseList, materialUnfinishedPurchasePages, productUnfinishedPurchaseList, productUnfinishedPurchasePages, salesVolumeRanking, type DownloadCenterExportProgress, type ExportGameProductsOptions, type ExportOuterPackagesOptions, type ExportPackingFreezeOptions, type ExportProductDeclarationArchiveOptions, type ExportWorkbookBufferResult, type ExportWorkbookFileResult, type ExportWorkbookResult } from 'new-erp-mcp';",
-        'export const checks = [commissionCreate, commissionList, erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, exportPackingFreeze, exportProductDeclarationArchive, marketOrderExport, materialUnfinishedPurchaseList, materialUnfinishedPurchasePages, productUnfinishedPurchaseList, productUnfinishedPurchasePages, salesVolumeRanking];',
-        'export type TypeChecks = [DownloadCenterExportProgress, ExportGameProductsOptions, ExportOuterPackagesOptions, ExportPackingFreezeOptions, ExportProductDeclarationArchiveOptions, ExportWorkbookBufferResult, ExportWorkbookFileResult, ExportWorkbookResult];',
+        "import { commissionCreate, commissionList, createAccountPool, erpClient, exportGameProducts, exportOuterPackages, exportPackingDetails, exportPackingFreeze, exportProductDeclarationArchive, marketOrderExport, materialUnfinishedPurchaseList, materialUnfinishedPurchasePages, productUnfinishedPurchaseList, productUnfinishedPurchasePages, salesVolumeRanking, type AccountPoolCredential, type CreateAccountPoolOptions, type DownloadCenterExportProgress, type ErpAccountPool, type ExportGameProductsOptions, type ExportOuterPackagesOptions, type ExportPackingFreezeOptions, type ExportProductDeclarationArchiveOptions, type ExportWorkbookBufferResult, type ExportWorkbookFileResult, type ExportWorkbookResult, type MarketOrderExportOptions, type PackingDetailExportOptions, type QueryPagesOptions } from 'new-erp-mcp';",
+        'export const checks = [commissionCreate, commissionList, createAccountPool, erpClient.getBaseUrl, exportGameProducts, exportOuterPackages, exportPackingDetails, exportPackingFreeze, exportProductDeclarationArchive, marketOrderExport, materialUnfinishedPurchaseList, materialUnfinishedPurchasePages, productUnfinishedPurchaseList, productUnfinishedPurchasePages, salesVolumeRanking];',
+        'export type TypeChecks = [AccountPoolCredential, CreateAccountPoolOptions, DownloadCenterExportProgress, ErpAccountPool, ExportGameProductsOptions, ExportOuterPackagesOptions, ExportPackingFreezeOptions, ExportProductDeclarationArchiveOptions, ExportWorkbookBufferResult, ExportWorkbookFileResult, ExportWorkbookResult, MarketOrderExportOptions, PackingDetailExportOptions, QueryPagesOptions];',
       ].join('\n'),
     );
     await fs.writeFile(

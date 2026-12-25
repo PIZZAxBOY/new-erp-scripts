@@ -6,9 +6,11 @@ import {
   requestJson,
   resolveImageUrl,
   resolveToken,
+  withErpContext,
   type AuthTokenArgs,
 } from './shared.ts';
-import { authArgs, queryData, type ArgSpec, type QuerySource, type RowRecord } from './query.ts';
+import { authArgs, mapBounded, queryData, type ArgSpec, type QuerySource, type RowRecord } from './query.ts';
+import type { ErpAccountPool } from './account-pool.ts';
 
 const SEARCH_ROUTE = '/products/game-product-list/get-search-sku';
 const IMAGE_ROUTE = '/products/game-product-list/image-list';
@@ -39,6 +41,8 @@ export interface ProductImageGroup extends ImageGroupDefinition {
 export interface ProductImagesOptions extends AuthTokenArgs {
   sku?: string;
   raw?: boolean;
+  concurrency?: number;
+  pool?: ErpAccountPool;
 }
 
 export interface ProductImagesResult {
@@ -128,11 +132,27 @@ export async function main(options: ProductImagesOptions = {}): Promise<ProductI
     throw new ArgumentError('raw must be true or false');
   }
   const sku = options.sku.trim();
-  const token = await resolveToken(options);
-  const search = new URL(`${getBaseUrl()}/index.php`);
-  search.searchParams.set('r', SEARCH_ROUTE);
-  search.searchParams.set('sku', sku);
-  const { data: matches } = await requestJson(search.href, { headers: { token }, label: SEARCH_ROUTE });
+  const pool = options.pool;
+  const poolSessions = pool ? await pool.sessions(options.signal) : null;
+  const token = poolSessions ? undefined : await resolveToken(options);
+
+  const runSearch = async (): Promise<unknown> => {
+    const search = new URL(`${getBaseUrl()}/index.php`);
+    search.searchParams.set('r', SEARCH_ROUTE);
+    search.searchParams.set('sku', sku);
+    const activeToken = token ?? (await resolveToken({ signal: options.signal }));
+    const { data } = await requestJson(search.href, {
+      headers: { token: activeToken },
+      label: SEARCH_ROUTE,
+      signal: options.signal,
+    });
+    return data;
+  };
+
+  const matches = poolSessions
+    ? await withErpContext({ ...poolSessions[0]!, signal: options.signal }, runSearch)
+    : await runSearch();
+
   if (
     !Array.isArray(matches)
     || matches.some((row) => !row || typeof (row as RowRecord).sku !== 'string' || !((row as RowRecord).sku as string).trim())
@@ -142,13 +162,27 @@ export async function main(options: ProductImagesOptions = {}): Promise<ProductI
   if (!matches.some((row) => (row as RowRecord).sku === sku)) {
     throw new EmptyResultError('new-erp product-images', 'No exact ERP SKU found');
   }
-  const result: ProductImageGroup[] = [];
-  for (const group of groups) {
-    const query: Record<string, string> = { sku, deal_type: group.dealType };
-    if (group.windowImageType) query.window_img_type = group.windowImageType;
-    const { data, source } = await queryData(IMAGE_ROUTE, query, { token });
-    result.push(imageGroup(data, group, source, options.raw));
-  }
+
+  const scanOffset = pool ? pool.nextScanOffset() : 0;
+  const result = await mapBounded(
+    groups,
+    async (group, index, signal) => {
+      const query: Record<string, string> = { sku, deal_type: group.dealType };
+      if (group.windowImageType) query.window_img_type = group.windowImageType;
+      if (poolSessions) {
+        return withErpContext(
+          { ...poolSessions[(scanOffset + index) % poolSessions.length]!, signal },
+          async () => {
+            const fetched = await queryData(IMAGE_ROUTE, query, { signal });
+            return imageGroup(fetched.data, group, fetched.source, options.raw);
+          },
+        );
+      }
+      const fetched = await queryData(IMAGE_ROUTE, query, { token, signal });
+      return imageGroup(fetched.data, group, fetched.source, options.raw);
+    },
+    { concurrency: options.concurrency ?? 4, signal: options.signal, maxConcurrency: 6 },
+  );
   const urls = [...new Set(result.flatMap((group) => group.images.map((image) => image.url)))];
   return {
     sku,

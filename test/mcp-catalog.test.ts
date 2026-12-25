@@ -114,7 +114,10 @@ test('the independent MCP registry preserves all business metadata and public AP
     'commission_create',
   ].sort();
   const api = await import('../src/index.ts');
-  const callable = Object.entries(api).filter(([name]) => name !== 'erpClient').map(([name]) => name).sort();
+  const callable = Object.entries(api)
+    .filter(([name]) => name !== 'erpClient' && name !== 'createAccountPool')
+    .map(([name]) => name)
+    .sort();
   const overrides: Record<string, string> = { erp_options: 'erpOptions', packing_detail_export: 'exportPackingDetails' };
   const publicNames = expected
     .map((name) => overrides[name] || name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()))
@@ -235,7 +238,7 @@ test('all operation boundaries exclude credentials, output, hooks and arbitrary 
               useType: '联盟佣金',
             }
             : {};
-    for (const field of [...hidden, 'baseUrl', 'url', 'route', 'onProgress', 'outputPath', 'unexpected']) {
+    for (const field of [...hidden, 'baseUrl', 'url', 'route', 'onProgress', 'outputPath', 'pool', 'unexpected']) {
       assert.equal(operation.schema.safeParse({ ...valid, [field]: 'injected' }).success, false, `${name}.${field}`);
       assert.throws(() => operation.invoke({ ...valid, [field]: 'injected' }));
       assert.equal(Object.hasOwn(inputSchema.properties, field), false);

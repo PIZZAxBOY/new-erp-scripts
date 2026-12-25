@@ -11,6 +11,7 @@ import erpClient, {
   requiredString,
   type AuthTokenArgs,
 } from './shared.ts';
+import type { ErpAccountPool } from './account-pool.ts';
 
 export const DOWNLOAD_CENTER_ROUTE = '/settings/download-center/index';
 export const DOWNLOAD_FILE_ROUTE = '/settings/download-center/download-file';
@@ -66,6 +67,8 @@ export interface DownloadCenterExportOptions extends AuthTokenArgs {
   output?: string;
   onProgress?: (progress: DownloadCenterExportProgress) => void | Promise<void>;
   signal?: AbortSignal;
+  pool?: ErpAccountPool;
+  beforeSubmit?: () => void | Promise<void>;
 }
 
 export interface ExportWorkbookBufferResult {
@@ -872,6 +875,22 @@ export async function runDownloadCenterExport({
     await ensureOutputPathAvailable(outputPath);
   }
 
+  if (options.pool) {
+    return options.pool.runExport(
+      async ({ beforeSubmit }) =>
+        runDownloadCenterExport({
+          label,
+          options: { ...options, pool: undefined, token: undefined, beforeSubmit },
+          submit,
+          matchesTask,
+          maxBytes,
+          requireAttachmentHeader,
+          validateZipStructure,
+        }),
+      { signal: options.signal },
+    );
+  }
+
   const effectiveSignal = combineAbortSignals(options.signal, erpClient.getErpSignal());
   throwIfAborted(effectiveSignal);
 
@@ -905,6 +924,8 @@ export async function runDownloadCenterExport({
   await reportProgress('submitting');
   const beforeRows = await fetchDownloadCenterTasks(auth, remaining(), effectiveSignal);
   const existingIds = new Set(beforeRows.map((row) => String(row.id)));
+
+  await options.beforeSubmit?.();
 
   let reuseExisting = false;
   try {

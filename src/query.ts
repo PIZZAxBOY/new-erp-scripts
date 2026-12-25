@@ -7,8 +7,10 @@ import {
   resolveToken,
   positiveInteger,
   requestJson,
+  withErpContext,
   type AuthTokenArgs,
 } from './shared.ts';
+import type { AccountPoolSession, ErpAccountPool } from './account-pool.ts';
 
 export interface ArgSpec {
   name: string;
@@ -27,6 +29,7 @@ export interface QuerySource {
 export interface QueryDataOptions extends AuthTokenArgs {
   timeoutMs?: number;
   signal?: AbortSignal;
+  pool?: ErpAccountPool;
 }
 
 export interface QueryPagesOptions extends QueryDataOptions {
@@ -60,6 +63,7 @@ const MAX_ACTIVE_CONCURRENT_SCANS = 1;
 const MAX_QUEUED_CONCURRENT_SCANS = 3;
 
 interface ScanWaiter {
+  maxActive: number;
   grant(): boolean;
 }
 
@@ -110,6 +114,12 @@ export async function queryData(
   query: Record<string, unknown>,
   options: QueryDataOptions = {},
 ): Promise<{ data: Record<string, unknown>; source: QuerySource }> {
+  if (options.pool) {
+    const session = await options.pool.pickQuerySession(0, options.signal);
+    return withErpContext({ ...session, signal: options.signal }, () =>
+      queryData(route, query, { ...options, pool: undefined, token: undefined }),
+    );
+  }
   const token = await resolveToken(options);
   const url = new URL(`${getBaseUrl()}/index.php`);
   url.searchParams.set('r', route);
@@ -206,7 +216,12 @@ function linkExternalSignals(
   };
 }
 
-function acquireScanSlot(origin: string, signals: Array<AbortSignal | undefined | null>): Promise<() => void> {
+function acquireScanSlot(
+  origin: string,
+  signals: Array<AbortSignal | undefined | null>,
+  maxActive = MAX_ACTIVE_CONCURRENT_SCANS,
+  maxQueued = MAX_QUEUED_CONCURRENT_SCANS,
+): Promise<() => void> {
   const unique = signals.filter(
     (item, index, list): item is AbortSignal => Boolean(item) && list.indexOf(item) === index,
   );
@@ -224,22 +239,31 @@ function acquireScanSlot(origin: string, signals: Array<AbortSignal | undefined 
     return () => {
       if (released) return;
       released = true;
-      while (currentState.queue.length > 0) {
-        const next = currentState.queue.shift()!;
-        if (next.grant()) return;
-      }
       currentState.active -= 1;
+      for (let i = 0; i < currentState.queue.length; ) {
+        const next = currentState.queue[i]!;
+        if (currentState.active < next.maxActive) {
+          currentState.queue.splice(i, 1);
+          currentState.active += 1;
+          if (!next.grant()) {
+            currentState.active -= 1;
+            continue;
+          }
+          continue;
+        }
+        i += 1;
+      }
       if (currentState.active === 0 && currentState.queue.length === 0) originScanGates.delete(origin);
     };
   };
-  if (currentState.active < MAX_ACTIVE_CONCURRENT_SCANS) {
+  if (currentState.active < maxActive) {
     currentState.active += 1;
     return Promise.resolve(createRelease());
   }
-  if (currentState.queue.length >= MAX_QUEUED_CONCURRENT_SCANS) {
+  if (currentState.queue.length >= maxQueued) {
     return Promise.reject(
       new CommandExecutionError(
-        `Too many concurrent full-pagination queries for ${origin} (max ${MAX_ACTIVE_CONCURRENT_SCANS} active, ${MAX_QUEUED_CONCURRENT_SCANS} queued)`,
+        `Too many concurrent full-pagination queries for ${origin} (max ${maxActive} active, ${maxQueued} queued)`,
       ),
     );
   }
@@ -247,6 +271,7 @@ function acquireScanSlot(origin: string, signals: Array<AbortSignal | undefined 
     let settled = false;
     let unlink = () => {};
     const waiter: ScanWaiter = {
+      maxActive,
       grant() {
         if (settled) return false;
         settled = true;
@@ -294,13 +319,49 @@ export async function* queryPages(
     throw new ArgumentError('fetchAll must be true or false');
   }
   if (options.fetchAll && page !== 1) throw new ArgumentError('page must be 1 when fetchAll=true');
-  const token = await resolveToken(options);
+
+  const pool = options.pool;
+  let poolSessions: AccountPoolSession[] | null = null;
+  let scanOffset = 0;
+  let token: string | undefined;
+  const externalSignals = [options.signal, getErpSignal()];
+
+  if (pool) {
+    const activeExternal = externalSignals.filter((s): s is AbortSignal => Boolean(s));
+    const initSignal = activeExternal.length > 1 ? AbortSignal.any(activeExternal) : activeExternal[0];
+    poolSessions = await pool.sessions(initSignal);
+    scanOffset = pool.nextScanOffset();
+  } else {
+    token = await resolveToken(options);
+  }
+
+  const fetchOnePage = (
+    pageNumber: number,
+    pageSignal?: AbortSignal,
+  ): Promise<{ data: Record<string, unknown>; source: QuerySource }> => {
+    if (poolSessions && poolSessions.length > 0) {
+      const session = poolSessions[(scanOffset + pageNumber - 1) % poolSessions.length]!;
+      return withErpContext({ ...session, signal: pageSignal }, () =>
+        queryData(
+          route,
+          { ...query, page: pageNumber, pageSize },
+          { ...options, pool: undefined, token: undefined, signal: pageSignal },
+        ),
+      );
+    }
+    return queryData(
+      route,
+      { ...query, page: pageNumber, pageSize },
+      { ...options, pool: undefined, token, signal: pageSignal ?? options.signal },
+    );
+  };
+
   if (!options.fetchAll || concurrency === 1) {
     let total: number | undefined;
     let fetchedCount = 0;
     const seen = new Set<string>();
     for (let current = page; ; current += 1) {
-      const result = await queryData(route, { ...query, page: current, pageSize }, { ...options, token });
+      const result = await fetchOnePage(current, options.signal);
       const { data } = result;
       const count = validatePage(data, current, pageSize, route);
       if (total === undefined) {
@@ -327,9 +388,17 @@ export async function* queryPages(
     return;
   }
 
-  const origin = new URL(getBaseUrl()).origin;
-  const externalSignals = [options.signal, getErpSignal()];
-  const releaseGate = await acquireScanSlot(origin, externalSignals);
+  const origin = new URL(poolSessions ? poolSessions[0]!.baseUrl : getBaseUrl()).origin;
+  const maxActiveScans = pool && poolSessions
+    ? Math.max(
+      1,
+      Math.min(poolSessions.length * pool.maxConcurrentScansPerAccount, pool.maxTotalConcurrentScans),
+    )
+    : MAX_ACTIVE_CONCURRENT_SCANS;
+  const maxQueuedScans = pool && poolSessions
+    ? Math.max(MAX_QUEUED_CONCURRENT_SCANS, maxActiveScans * 3)
+    : MAX_QUEUED_CONCURRENT_SCANS;
+  const releaseGate = await acquireScanSlot(origin, externalSignals, maxActiveScans, maxQueuedScans);
   const controller = new AbortController();
   let firstError: unknown = null;
   let notifyConsumer: (() => void) | null = null;
@@ -353,11 +422,7 @@ export async function* queryPages(
   const unlinkSignals = linkExternalSignals(externalSignals, fail);
   try {
     if (firstError) throw firstError;
-    const firstResult = await queryData(
-      route,
-      { ...query, page: 1, pageSize },
-      { ...options, token, signal: controller.signal },
-    );
+    const firstResult = await fetchOnePage(1, controller.signal);
     const total = validatePage(firstResult.data, 1, pageSize, route);
     const totalPages = Math.ceil(total / pageSize);
     if (totalPages > maxPages) {
@@ -394,11 +459,7 @@ export async function* queryPages(
         const pageNumber = nextToFetch;
         nextToFetch += 1;
         try {
-          const result = await queryData(
-            route,
-            { ...query, page: pageNumber, pageSize },
-            { ...options, token, signal: controller.signal },
-          );
+          const result = await fetchOnePage(pageNumber, controller.signal);
           if (controller.signal.aborted) return;
           const count = validatePage(result.data, pageNumber, pageSize, route);
           if (count !== total) {
@@ -472,4 +533,59 @@ export async function queryList(
     fetchedCount: rows.length,
     complete: first!.page === 1 && rows.length === first!.totalCount,
   };
+}
+
+export async function mapBounded<T, R>(
+  items: readonly T[],
+  worker: (item: T, index: number, signal: AbortSignal) => Promise<R>,
+  options: { concurrency?: number; signal?: AbortSignal; maxConcurrency?: number } = {},
+): Promise<R[]> {
+  const maxConcurrency = options.maxConcurrency ?? MAX_CONCURRENCY;
+  let concurrency = Math.min(4, maxConcurrency);
+  if (options.concurrency !== undefined) {
+    if (
+      typeof options.concurrency !== 'number'
+      || !Number.isInteger(options.concurrency)
+      || options.concurrency < 1
+      || options.concurrency > maxConcurrency
+    ) {
+      throw new ArgumentError(`concurrency must be an integer between 1 and ${maxConcurrency}`);
+    }
+    concurrency = options.concurrency;
+  }
+  if (items.length === 0) return [];
+  const controller = new AbortController();
+  let firstError: unknown = null;
+  const fail = (error: unknown) => {
+    if (!firstError) firstError = error;
+    if (!controller.signal.aborted) controller.abort(firstError);
+  };
+  const unlink = linkExternalSignals([options.signal, getErpSignal()], fail);
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  const runWorker = async () => {
+    while (!controller.signal.aborted) {
+      const index = nextIndex;
+      if (index >= items.length) return;
+      nextIndex += 1;
+      try {
+        results[index] = await worker(items[index]!, index, controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted) fail(error);
+        return;
+      }
+    }
+  };
+
+  try {
+    if (firstError) throw firstError;
+    const workerCount = Math.min(concurrency, items.length);
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (firstError) throw firstError;
+    return results;
+  } finally {
+    if (!controller.signal.aborted) controller.abort();
+    unlink();
+  }
 }
