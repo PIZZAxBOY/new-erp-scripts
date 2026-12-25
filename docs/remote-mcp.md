@@ -6,14 +6,14 @@
 
 - 生产目录为 `~/apps/new-erp-mcp/repo/`，检出 GitHub `origin` 的 `main` 分支。生产服务支持系统级 LaunchDaemon `/Library/LaunchDaemons/com.aster.new-erp-mcp.plist`（`root:wheel 0600`，`system/com.aster.new-erp-mcp`），并向后兼容旧版用户级 LaunchAgent `~/Library/LaunchAgents/com.aster.new-erp-mcp.plist`（`gui/<uid>/com.aster.new-erp-mcp`），均从该目录运行 `scripts/mcp-http.js`。
 - `~/apps/new-erp-mcp/private/` 保存 `server.json`、令牌、ERP 凭据和 `order-review.env`，`state/` 保存任务、数据及缓存，`logs/` 保存服务日志。这些目录都与 `repo/` 同级。发布只更新检出及其 `node_modules/`，旧版本包可以留在原处。
-- 在本地提交并推送 `main`，从仓库根目录运行 `./ops/deploy-aster.sh`（支持严格只读 `--dry-run` 预检，以及 `NEW_ERP_DEPLOY_REPO` / `NEW_ERP_DEPLOY_BUN` / `NEW_ERP_DEPLOY_CONFIG` 仅用于补全缺失元数据，若与活跃服务元数据冲突则中止）。脚本核对本地 `HEAD` 与 GitHub `main` 一致后，自动探测 `aster` 上的运行域（优先 `system/com.aster.new-erp-mcp`，仅在明确未找到且不存在 `/Library/LaunchDaemons/com.aster.new-erp-mcp.plist` 时回退 `gui/<uid>/com.aster.new-erp-mcp`），一次性锁定服务目标、UID、检出路径、入口脚本、配置和健康检查端点，并在取锁后写入前与重启验收阶段逐项复核，防止跨域或路径漂移。
+- 在本地提交并推送 `main`，从仓库根目录运行 `./ops/deploy-aster.sh`（要求远端具备 `/usr/bin/python3`（Python 3.7+）；支持严格只读 `--dry-run` 预检，以及 `NEW_ERP_DEPLOY_REPO` / `NEW_ERP_DEPLOY_BUN` / `NEW_ERP_DEPLOY_CONFIG` 仅用于补全缺失元数据，若与活跃服务元数据冲突则中止）。脚本核对本地 `HEAD` 与 GitHub `main` 一致后，自动探测 `aster` 上的运行域（优先 `system/com.aster.new-erp-mcp`，仅在明确未找到且不存在 `/Library/LaunchDaemons/com.aster.new-erp-mcp.plist` 时回退 `gui/<uid>/com.aster.new-erp-mcp`），一次性锁定服务目标、UID、检出路径、入口脚本、配置和健康检查端点，并在取锁后写入前、依赖安装后重启前（含交互 `ssh -t` 会话内部）与重启验收阶段逐项复核，同时在验收前重读配置校验端点，防止跨域、路径或端口漂移。
 - 若目标运行在 `system/` 域：脚本通过 `sudo -n -ll /bin/launchctl kickstart -k system/com.aster.new-erp-mcp` 精确核对目标命令是否具备明确免密授权（`!authenticate`）。无法确认免密权限且无交互 TTY 时，会在远端变更前直接 fail-closed 退出并给出交互命令提示；在交互终端中会先更新检出与依赖，再通过 `ssh -t aster 'sudo /bin/launchctl kickstart -k system/com.aster.new-erp-mcp'` 终止旧实例并拉起新实例，随后等待同一服务目标出现新 PID 且 `/healthz` 返回 HTTP 200 与 `{"ok":true}`。若目标运行在旧版 `gui/<uid>/` 域，仍按重启前确切状态执行 `launchctl kill SIGTERM`（运行中）或 `launchctl kickstart`（已确认停止）；若服务状态查询失败则中止而不盲目启动。
 - 首次用脚本安装依赖、依赖清单变更或安装记录缺失时，运行 `bun install --production --frozen-lockfile`。服务由 Bun 直接运行 TypeScript 源码（经由 `scripts/mcp-http.js` 兼容入口），无需构建。即使新旧提交相同，也会重启并探测。输出包含新旧提交、服务 PID 和 Git 状态；若依赖安装或重启在代码更新后失败，会保留原退出码并打印 `Previous commit` 与回滚/恢复指引。
-- 部署锁 `~/apps/new-erp-mcp/.deploy.lock/` 内保存当次发布的 `owner` 标识，退出时仅由持有者本人释放。如果 SSH 发布中断后遗留了残锁，先确认对应发布进程已退出，再清理其中的 `owner` 文件并用 `rmdir` 删除空锁目录。
+- 部署锁 `~/apps/new-erp-mcp/.deploy.lock/` 内保存当次发布的 `owner` 标识与交接状态（`active` / `handed_off`），远端准备阶段由远端进程独占清理权，仅在交接完成后才由本地释放。如果 SSH 在准备阶段断线（如 exit 255），本地不会擅自删锁；请先确认远端发布进程已退出，再清理其中的 `owner` 文件并用 `rmdir` 删除空锁目录。
 
 ### 回滚
 
-使用发布输出的 `Previous commit`。先在 `ssh aster` 中进入生产目录，确认 `git status --short` 无输出，再把 `main` 回退到该提交。`--keep` 会在重置与本地修改冲突时中止。
+使用发布输出的 `Previous commit`。先在 `ssh aster` 中进入本次发布实际选中的生产目录（默认为 `~/apps/new-erp-mcp/repo`），确认 `git status --short` 无输出，再把 `main` 回退到该提交。`--keep` 会在重置与本地修改冲突时中止。
 
 ```sh
 cd ~/apps/new-erp-mcp/repo

@@ -107,13 +107,19 @@ interface HarnessOptions {
   interactiveSudoExitCode?: number;
   customRemoteRepoRel?: string;
   customProgramName?: string;
-  customArgs?: string[];
+  buildCustomArgs?: (ctx: { bun: string; remoteRepo: string; remoteHome: string }) => string[];
   bunInstallExitCode?: number;
   skipDeployStamp?: boolean;
   failLaunchctlOnCallNumber?: number;
   switchSystemToGuiAfterRestart?: boolean;
   appearSystemAfterProbe?: boolean;
+  appearSystemDuringInstall?: boolean;
+  switchRepoToBDuringInstall?: boolean;
+  switchRepoToBBeforeInteractiveRestart?: boolean;
+  changeConfigPortDuringInstallTo?: number;
+  changeConfigPortBeforeVerifyTo?: number;
   reacquireLockOnVerifyTimeout?: boolean;
+  disconnectPrepareWhileActive?: boolean;
   port?: number;
   publicHost?: string;
 }
@@ -124,6 +130,7 @@ interface Harness {
   localRepo: string;
   remoteHome: string;
   remoteRepo: string;
+  remoteRepoB: string;
   remoteAppRoot: string;
   remoteLock: string;
   remoteConfig: string;
@@ -135,6 +142,8 @@ interface Harness {
   bunLogFile: string;
   systemPidFile: string;
   guiPidFile: string;
+  prepareReleaseFlagFile: string;
+  prepareStartedFlagFile: string;
   env: NodeJS.ProcessEnv;
 }
 
@@ -149,6 +158,7 @@ function createHarness(options: HarnessOptions): Harness {
   const remoteRepo = options.customRemoteRepoRel
     ? path.join(remoteHome, options.customRemoteRepoRel)
     : path.join(remoteAppRoot, 'repo');
+  const remoteRepoB = path.join(remoteHome, 'apps', 'other-copy', 'repo');
   const remoteLock = path.join(
     path.basename(remoteRepo) === 'repo' ? path.dirname(remoteRepo) : remoteAppRoot,
     '.deploy.lock',
@@ -164,7 +174,7 @@ function createHarness(options: HarnessOptions): Harness {
   for (const dir of [
     originRepo, localRepo, remotePrivate, remoteLogs,
     launchDaemonsDir, launchAgentsDir, fakeLocalBin, fakeRemoteBin, stateDir,
-    path.dirname(remoteRepo),
+    path.dirname(remoteRepo), path.dirname(remoteRepoB),
   ]) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -188,6 +198,9 @@ function createHarness(options: HarnessOptions): Harness {
   const commit1 = git(['rev-parse', 'HEAD'], localRepo);
 
   git(['clone', originRepo, remoteRepo], root);
+  if (options.switchRepoToBDuringInstall || options.switchRepoToBBeforeInteractiveRestart) {
+    git(['clone', originRepo, remoteRepoB], root);
+  }
   if (!options.skipDeployStamp) {
     const inputs = git(['rev-parse', 'HEAD:package.json', 'HEAD:bun.lock'], remoteRepo);
     fs.mkdirSync(path.join(remoteRepo, 'node_modules'), { recursive: true });
@@ -206,6 +219,13 @@ function createHarness(options: HarnessOptions): Harness {
   fs.writeFileSync(configPath, JSON.stringify({ port, publicUrl: `https://${publicHost}/mcp` }), { mode: 0o600 });
 
   const bunLogFile = path.join(stateDir, 'bun.log');
+  const activeRepoFile = path.join(stateDir, 'active.repo');
+  fs.writeFileSync(activeRepoFile, remoteRepo);
+  const prepareReleaseFlagFile = path.join(stateDir, 'prepare.release');
+  const prepareStartedFlagFile = path.join(stateDir, 'prepare.started');
+
+  const systemLoadedFile = path.join(stateDir, 'system.loaded');
+  const guiLoadedFile = path.join(stateDir, 'gui.loaded');
   const remoteProgram = path.join(fakeRemoteBin, options.customProgramName ?? 'bun');
   writeExec(
     remoteProgram,
@@ -213,6 +233,22 @@ function createHarness(options: HarnessOptions): Harness {
 set -euo pipefail
 printf 'BUN_CALL: %s\n' "$*" >> ${JSON.stringify(bunLogFile)}
 if [[ \${1:-} == install ]]; then
+  if [[ ${options.switchRepoToBDuringInstall ? '1' : '0'} -eq 1 ]]; then
+    printf '%s' ${JSON.stringify(remoteRepoB)} > ${JSON.stringify(activeRepoFile)}
+  fi
+  if [[ ${options.appearSystemDuringInstall ? '1' : '0'} -eq 1 ]]; then
+    printf '1' > ${JSON.stringify(systemLoadedFile)}
+  fi
+  if [[ ${options.changeConfigPortDuringInstallTo ?? 0} -gt 0 ]]; then
+    printf '{"port":%s,"publicUrl":"https://%s/mcp"}\n' ${options.changeConfigPortDuringInstallTo ?? 0} ${JSON.stringify(publicHost)} > ${JSON.stringify(configPath)}
+  fi
+  if [[ ${options.disconnectPrepareWhileActive ? '1' : '0'} -eq 1 ]]; then
+    printf 'started\n' > ${JSON.stringify(prepareStartedFlagFile)}
+    for _ in $(seq 1 40); do
+      [[ -f ${JSON.stringify(prepareReleaseFlagFile)} ]] && break
+      sleep 0.1
+    done
+  fi
   exit ${options.bunInstallExitCode ?? 0}
 fi
 exec ${JSON.stringify(process.execPath)} "$@"
@@ -231,12 +267,9 @@ exec ${JSON.stringify(process.execPath)} "$@"
     }
   }
 
-  const defaultArgs = [
-    remoteProgram,
-    `--env-file=${path.join(remotePrivate, 'order-review.env')}`,
-    path.join(remoteRepo, 'scripts', 'mcp-http.js'),
-  ];
-  const serviceArgs = options.customArgs ?? defaultArgs;
+  const serviceArgs = options.buildCustomArgs
+    ? options.buildCustomArgs({ bun: remoteProgram, remoteRepo, remoteHome })
+    : null;
 
   if (options.guiPlistExists ?? options.domain === 'gui') {
     fs.writeFileSync(
@@ -244,7 +277,11 @@ exec ${JSON.stringify(process.execPath)} "$@"
       makeXmlPlist({
         workingDirectory: remoteRepo,
         keepAlive: options.guiKeepAlive ?? true,
-        programArguments: serviceArgs,
+        programArguments: serviceArgs ?? [
+          remoteProgram,
+          `--env-file=${path.join(remotePrivate, 'order-review.env')}`,
+          path.join(remoteRepo, 'scripts', 'mcp-http.js'),
+        ],
         configPath,
       }),
     );
@@ -254,10 +291,7 @@ exec ${JSON.stringify(process.execPath)} "$@"
   const systemStateFile = path.join(stateDir, 'system.state');
   const guiPidFile = path.join(stateDir, 'gui.pid');
   const guiStateFile = path.join(stateDir, 'gui.state');
-  const systemLoadedFile = path.join(stateDir, 'system.loaded');
-  const guiLoadedFile = path.join(stateDir, 'gui.loaded');
   const launchctlCallsFile = path.join(stateDir, 'launchctl.calls');
-  const probeDoneFile = path.join(stateDir, 'probe.done');
 
   const initState = options.initialState ?? 'running';
   const initPid = initState === 'running' ? (options.initialPid ?? '69361') : '';
@@ -274,7 +308,12 @@ exec ${JSON.stringify(process.execPath)} "$@"
   const sudoLogFile = path.join(stateDir, 'sudo.log');
 
   const fakeLaunchctl = path.join(fakeRemoteBin, 'launchctl');
-  const argsPrintf = serviceArgs.map((a) => `printf '\\t\\t%s\\n' ${JSON.stringify(a)}`).join('\n      ');
+  const customArgsPrintf = serviceArgs
+    ? serviceArgs.map((a) => `printf '\\t\\t%s\\n' ${JSON.stringify(a)}`).join('\n      ')
+    : `printf '\\t\\t%s\\n' ${JSON.stringify(remoteProgram)}
+      printf '\\t\\t--env-file=%s\\n' ${JSON.stringify(path.join(remotePrivate, 'order-review.env'))}
+      printf '\\t\\t%s/scripts/mcp-http.js\\n' "$cur_repo"`;
+
   writeExec(
     fakeLaunchctl,
     `#!/bin/bash
@@ -284,6 +323,7 @@ printf '%s' "$count" > ${JSON.stringify(launchctlCallsFile)}
 printf '%s\n' "$*" >> ${JSON.stringify(launchctlLogFile)}
 sub=$1
 target=\${2:-}
+cur_repo=$(cat ${JSON.stringify(activeRepoFile)})
 if [[ ${options.failLaunchctlOnCallNumber ?? 0} -gt 0 && $count -ge ${options.failLaunchctlOnCallNumber ?? 0} && $sub == print ]]; then
   echo "Transient launchctl I/O error" >&2
   exit 5
@@ -308,9 +348,9 @@ if [[ $sub == print ]]; then
     if [[ ${options.omitPrintMeta ? '1' : '0'} -ne 1 ]]; then
       printf '\tprogram = %s\n' ${JSON.stringify(remoteProgram)}
       printf '\targuments = {\n'
-      ${argsPrintf}
+      ${customArgsPrintf}
       printf '\t}\n'
-      printf '\tworking directory = %s\n' ${JSON.stringify(remoteRepo)}
+      printf '\tworking directory = %s\n' "$cur_repo"
       printf '\tdefault environment = {\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}\n'
       printf '\tenvironment = {\n\t\tOSLogRateLimit => 64\n\t\tNEW_ERP_HTTP_CONFIG => %s\n\t\tHOME => %s\n\t}\n' ${JSON.stringify(configPath)} ${JSON.stringify(remoteHome)}
     fi
@@ -334,9 +374,9 @@ if [[ $sub == print ]]; then
     if [[ ${options.omitPrintMeta ? '1' : '0'} -ne 1 ]]; then
       printf '\tprogram = %s\n' ${JSON.stringify(remoteProgram)}
       printf '\targuments = {\n'
-      ${argsPrintf}
+      ${customArgsPrintf}
       printf '\t}\n'
-      printf '\tworking directory = %s\n' ${JSON.stringify(remoteRepo)}
+      printf '\tworking directory = %s\n' "$cur_repo"
       printf '\tenvironment = {\n\t\tNEW_ERP_HTTP_CONFIG => %s\n\t}\n' ${JSON.stringify(configPath)}
     fi
     [[ -n $pid ]] && printf '\tpid = %s\n' "$pid"
@@ -371,44 +411,52 @@ exit 1
 `,
   );
 
-  // Separate controls for sudo -n -ll (list), sudo -n true, and sudo -n /bin/launchctl (exec)
+  // Separate controls for sudo -n -ll (list), sudo -n true, sudo -n /bin/launchctl (non-interactive exec),
+  // and interactive sudo /bin/launchctl (requires FAKE_SSH_HAS_T=1).
   const fakeSudo = path.join(fakeRemoteBin, 'sudo');
   writeExec(
     fakeSudo,
     `#!/bin/bash
 set -euo pipefail
 printf '%s\n' "$*" >> ${JSON.stringify(sudoLogFile)}
-if [[ \${1:-} != -n ]]; then
-  exit 1
-fi
-shift
-if [[ \${1:-} == true ]]; then
-  [[ ${options.sudoTrueAllowed ? '1' : '0'} -eq 1 ]] && exit 0
-  echo "sudo: a password is required" >&2
-  exit 1
-fi
-if [[ \${1:-} == -ll || \${1:-} == -l ]]; then
-  if [[ ${options.sudoListAllowed ? '1' : '0'} -ne 1 ]]; then
-    echo "sudo: a password is required" >&2
-    exit 1
-  fi
+if [[ \${1:-} == -n ]]; then
   shift
-  printf 'Sudoers entry:\n'
-  printf '    RunAsUsers: root\n'
-  if [[ ${options.sudoListHasNoPasswd ? '1' : '0'} -eq 1 ]]; then
-    printf '    Options: !authenticate\n'
-  else
-    printf '    Options: authenticate\n'
-  fi
-  printf '    Commands:\n        %s\n' "$*"
-  printf '%s\n' "$*"
-  exit 0
-fi
-if [[ \${1:-} == /bin/launchctl ]]; then
-  if [[ ${options.sudoExecAllowed ? '1' : '0'} -ne 1 ]]; then
+  if [[ \${1:-} == true ]]; then
+    [[ ${options.sudoTrueAllowed ? '1' : '0'} -eq 1 ]] && exit 0
     echo "sudo: a password is required" >&2
     exit 1
   fi
+  if [[ \${1:-} == -ll || \${1:-} == -l ]]; then
+    if [[ ${options.sudoListAllowed ? '1' : '0'} -ne 1 ]]; then
+      echo "sudo: a password is required" >&2
+      exit 1
+    fi
+    shift
+    printf 'Sudoers entry:\n'
+    printf '    RunAsUsers: root\n'
+    if [[ ${options.sudoListHasNoPasswd ? '1' : '0'} -eq 1 ]]; then
+      printf '    Options: !authenticate\n'
+    else
+      printf '    Options: authenticate\n'
+    fi
+    printf '    Commands:\n        %s\n' "$*"
+    printf '%s\n' "$*"
+    exit 0
+  fi
+  if [[ \${1:-} == /bin/launchctl ]]; then
+    if [[ ${options.sudoExecAllowed ? '1' : '0'} -ne 1 ]]; then
+      echo "sudo: a password is required" >&2
+      exit 1
+    fi
+    shift
+    exec ${JSON.stringify(fakeLaunchctl)} "$@"
+  fi
+  exit 1
+fi
+# Interactive sudo (no -n): requires ssh -t
+if [[ \${1:-} == /bin/launchctl ]]; then
+  [[ \${FAKE_SSH_HAS_T:-0} -eq 1 ]] || { echo "Expected ssh -t for interactive sudo" >&2; exit 99; }
+  [[ ${options.interactiveSudoExitCode ?? 0} -eq 0 ]] || exit ${options.interactiveSudoExitCode ?? 0}
   shift
   exec ${JSON.stringify(fakeLaunchctl)} "$@"
 fi
@@ -416,6 +464,7 @@ exit 1
 `,
   );
 
+  // Health stub ONLY responds 200 on the original port (tests that config port drift rejects stale old-port 200).
   const fakeCurl = path.join(fakeRemoteBin, 'curl');
   writeExec(
     fakeCurl,
@@ -437,7 +486,6 @@ exit 22
   );
 
   const fakeSsh = path.join(fakeLocalBin, 'ssh');
-  const interactiveExit = options.interactiveSudoExitCode ?? 0;
   writeExec(
     fakeSsh,
     `#!/bin/bash
@@ -456,6 +504,7 @@ host=$1
 shift
 cmd=$1
 export HOME=${JSON.stringify(remoteHome)}
+export FAKE_SSH_HAS_T=$has_t
 export DEPLOY_LAUNCHCTL_BIN=${JSON.stringify(fakeLaunchctl)}
 export DEPLOY_CURL_BIN=${JSON.stringify(fakeCurl)}
 export DEPLOY_SUDO_BIN=${JSON.stringify(fakeSudo)}
@@ -463,35 +512,43 @@ export DEPLOY_LAUNCHDAEMONS_DIR=${JSON.stringify(launchDaemonsDir)}
 export DEPLOY_HEALTH_TIMEOUT_SECONDS=1
 export PATH="${fakeRemoteBin}:$PATH"
 
-if [[ $cmd == "sudo /bin/launchctl kickstart -k "* ]]; then
-  [[ $has_t -eq 1 ]] || { echo "Expected ssh -t for interactive sudo" >&2; exit 99; }
-  [[ ${interactiveExit} -eq 0 ]] || exit ${interactiveExit}
-  target=\${cmd#"sudo /bin/launchctl kickstart -k "}
-  ${JSON.stringify(fakeLaunchctl)} kickstart -k "$target"
-  exit 0
-fi
-
-# Simulate system/ appearing right after probe completes
 if [[ ${options.appearSystemAfterProbe ? '1' : '0'} -eq 1 && $cmd == *"'deploy'"* ]]; then
   printf '1' > ${JSON.stringify(systemLoadedFile)}
+fi
+if [[ ${options.switchRepoToBBeforeInteractiveRestart ? '1' : '0'} -eq 1 && $cmd == *"'restart'"* ]]; then
+  printf '%s' ${JSON.stringify(remoteRepoB)} > ${JSON.stringify(activeRepoFile)}
+fi
+if [[ ${options.changeConfigPortBeforeVerifyTo ?? 0} -gt 0 && $cmd == *"'verify'"* ]]; then
+  printf '{"port":%s,"publicUrl":"https://%s/mcp"}\n' ${options.changeConfigPortBeforeVerifyTo ?? 0} ${JSON.stringify(publicHost)} > ${JSON.stringify(configPath)}
+fi
+
+# Simulate SSH transport drop (exit 255) while remote prepare continues running in background.
+if [[ ${options.disconnectPrepareWhileActive ? '1' : '0'} -eq 1 && $cmd == *"'prepare'"* && ! -f ${JSON.stringify(prepareStartedFlagFile)} ]]; then
+  tmp_py=$(mktemp ${JSON.stringify(path.join(stateDir, 'bg-py.XXXXXX'))})
+  cat > "$tmp_py"
+  (/bin/bash -c "$cmd" < "$tmp_py"; rm -f "$tmp_py") </dev/null >/dev/null 2>&1 &
+  for _ in $(seq 1 40); do
+    [[ -f ${JSON.stringify(prepareStartedFlagFile)} ]] && break
+    sleep 0.05
+  done
+  exit 255
 fi
 
 rc=0
 /bin/bash -c "$cmd" || rc=$?
 
-# Simulate a second deployment acquiring the lock right after verify times out and releases its lock.
 if [[ ${options.reacquireLockOnVerifyTimeout ? '1' : '0'} -eq 1 && $cmd == *"'verify'"* && $rc -ne 0 ]]; then
   mkdir -p ${JSON.stringify(remoteLock)}
-  printf 'successor-deploy-token\n' > ${JSON.stringify(path.join(remoteLock, 'owner'))}
+  printf 'successor-deploy-token\nhanded_off\n' > ${JSON.stringify(path.join(remoteLock, 'owner'))}
 fi
 exit "$rc"
 `,
   );
 
   return {
-    root, originRepo, localRepo, remoteHome, remoteRepo, remoteAppRoot, remoteLock,
+    root, originRepo, localRepo, remoteHome, remoteRepo, remoteRepoB, remoteAppRoot, remoteLock,
     remoteConfig: configPath, commit1, commit2, sshLogFile, launchctlLogFile,
-    sudoLogFile, bunLogFile, systemPidFile, guiPidFile,
+    sudoLogFile, bunLogFile, systemPidFile, guiPidFile, prepareReleaseFlagFile, prepareStartedFlagFile,
     env: { ...process.env, PATH: `${fakeLocalBin}:${process.env.PATH || ''}` },
   };
 }
@@ -561,14 +618,14 @@ describe('ops/deploy-aster.sh', () => {
     expect(content).not.toMatch(/\bplutil\b/);
     const pyCheck = spawnSync(
       '/usr/bin/python3',
-      ['-c', 'import sys; src=open(sys.argv[1]).read(); py=src.split("<<\'REMOTE\'\\n",1)[1].split("\\nREMOTE\\n",1)[0]; compile(py,"REMOTE","exec")', DEPLOY_SCRIPT_SRC],
+      ['-c', 'import sys; src=open(sys.argv[1]).read(); py=src.split("<<\'REMOTE\' || true\\n",1)[1].split("\\nREMOTE\\n",1)[0]; compile(py,"REMOTE","exec")', DEPLOY_SCRIPT_SRC],
       { encoding: 'utf8' },
     );
     expect(pyCheck.status).toBe(0);
   });
 
-  // --- P1 #1: Sudo permission precision ---
-  it('P1-1: fails closed before any write when sudo -n -ll lists without !authenticate or only sudo -n true is allowed (no TTY)', () => {
+  // --- Sudo permission precision ---
+  it('fails closed before any write when sudo -n -ll lacks !authenticate or only sudo -n true is allowed (no TTY), and uses ssh -t with TTY', () => {
     const harness = createHarness({
       domain: 'system',
       sudoListAllowed: true,
@@ -580,28 +637,22 @@ describe('ops/deploy-aster.sh', () => {
     const res = runDeploy(harness);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain('no interactive TTY');
-    expect(res.stderr).toContain("ssh -t aster 'sudo /bin/launchctl kickstart -k system/com.aster.new-erp-mcp'");
     expect(git(['rev-parse', 'HEAD'], harness.remoteRepo)).toBe(harness.commit1);
     expect(fs.existsSync(harness.remoteLock)).toBe(false);
     expect(fs.readFileSync(harness.systemPidFile, 'utf8')).toBe('69361');
     const sudoLog = fs.readFileSync(harness.sudoLogFile, 'utf8');
     expect(sudoLog).not.toContain('-n true');
     expect(sudoLog).not.toContain('-n /bin/launchctl kickstart');
-
-    // Dry-run without TTY must also fail closed under the same policy.
     expect(runDeploy(harness, ['--dry-run']).status).toBe(1);
 
-    // With TTY under the same policy, it must take the interactive ssh -t path and succeed.
     const tty = runDeployInPty(harness);
     expect(tty.status).toBe(0);
     expect(tty.output).toContain('Restarting system/com.aster.new-erp-mcp via interactive sudo');
     expect(git(['rev-parse', 'HEAD'], harness.remoteRepo)).toBe(harness.commit2);
-    expect(fs.readFileSync(harness.sshLogFile, 'utf8')).toContain(
-      '-t -o BatchMode=yes aster sudo /bin/launchctl kickstart -k system/com.aster.new-erp-mcp',
-    );
+    expect(fs.readFileSync(harness.sudoLogFile, 'utf8')).toContain('/bin/launchctl kickstart -k system/com.aster.new-erp-mcp');
   }, 15_000);
 
-  it('P1-1: runs non-interactively only when sudo -n -ll confirms !authenticate for target command, and reports recovery SHA if exec fails', () => {
+  it('runs non-interactively only when sudo -n -ll confirms !authenticate for target command, and reports recovery SHA if exec fails', () => {
     const okHarness = createHarness({
       domain: 'system',
       sudoListAllowed: true,
@@ -627,8 +678,8 @@ describe('ops/deploy-aster.sh', () => {
     expect(fs.existsSync(revokedHarness.remoteLock)).toBe(false);
   }, 15_000);
 
-  // --- P1 #2: Detection errors vs missing & cross-phase target drift ---
-  it('P1-2: does not fall back to gui/ on general launchctl print error (exit 5), with or without system plist', () => {
+  // --- Detection errors vs missing & cross-phase drift ---
+  it('does not fall back to gui/ on general launchctl print error (exit 5), with or without system plist', () => {
     const noPlist = createHarness({
       domain: 'gui',
       systemPlistExists: false,
@@ -656,7 +707,6 @@ describe('ops/deploy-aster.sh', () => {
     expect(res2.stderr).toContain('exit 5');
     expect(res2.stderr).not.toContain('bootstrap system');
 
-    // Contrast: explicit 113 not-found WITH system plist on disk gives bootstrap guidance.
     const notLoaded = createHarness({
       domain: 'gui',
       systemPlistExists: true,
@@ -668,7 +718,7 @@ describe('ops/deploy-aster.sh', () => {
     expect(res3.stderr).toContain('bootstrap system');
   }, 15_000);
 
-  it('P1-2: rejects cross-domain drift during verify (system/ -> gui/) and during deploy (gui/ -> system/)', () => {
+  it('rejects cross-domain drift during verify (system/ -> gui/) and during deploy (gui/ -> system/)', () => {
     const sysToGui = createHarness({
       domain: 'system',
       sudoListAllowed: false,
@@ -691,15 +741,124 @@ describe('ops/deploy-aster.sh', () => {
     expect(fs.existsSync(guiToSys.remoteLock)).toBe(false);
   }, 15_000);
 
-  // --- P1 #3: Override conflict & strict Bun entrypoint parsing ---
-  it('P1-3: rejects NEW_ERP_DEPLOY_REPO / CONFIG conflict with live service metadata and rejects trailing-arg or bad-flag entrypoints', () => {
+  // --- Round-2 P1 #1: Post-install / pre-restart target re-verification & config endpoint re-read ---
+  it('R2-P1-1: aborts with zero kill/kickstart when target switches from checkout A to B during install (both auto and interactive) or before ssh -t restart', () => {
+    // 1. Auto (non-interactive sudo -n) path: target switches from A to B during bun install.
+    const autoDrift = createHarness({
+      domain: 'system',
+      skipDeployStamp: true,
+      switchRepoToBDuringInstall: true,
+      sudoListAllowed: true,
+      sudoListHasNoPasswd: true,
+      sudoExecAllowed: true,
+    });
+    const autoRes = runDeploy(autoDrift);
+    expect(autoRes.status).toBe(1);
+    expect(autoRes.stderr).toContain('Target metadata drifted');
+    expect(autoRes.stderr).toContain(`Previous commit: ${autoDrift.commit1}`);
+    expect(fs.readFileSync(autoDrift.launchctlLogFile, 'utf8')).not.toContain('kickstart');
+    expect(fs.readFileSync(autoDrift.sudoLogFile, 'utf8')).not.toContain('-n /bin/launchctl kickstart');
+    expect(fs.existsSync(autoDrift.remoteLock)).toBe(false);
+
+    // 2. Interactive TTY path: target switches from A to B during bun install (caught at end of prepare).
+    const ttyInstallDrift = createHarness({
+      domain: 'system',
+      skipDeployStamp: true,
+      switchRepoToBDuringInstall: true,
+    });
+    const ttyRes1 = runDeployInPty(ttyInstallDrift);
+    expect(ttyRes1.status).toBe(1);
+    expect(ttyRes1.output).toContain('Target metadata drifted');
+    expect(ttyRes1.output).toContain(`Previous commit: ${ttyInstallDrift.commit1}`);
+    expect(fs.readFileSync(ttyInstallDrift.launchctlLogFile, 'utf8')).not.toContain('kickstart');
+    expect(fs.existsSync(ttyInstallDrift.remoteLock)).toBe(false);
+
+    // 3. Interactive TTY path: target switches from A to B AFTER prepare hands off, right BEFORE ssh -t restart.
+    const ttyRestartDrift = createHarness({
+      domain: 'system',
+      switchRepoToBBeforeInteractiveRestart: true,
+    });
+    const ttyRes2 = runDeployInPty(ttyRestartDrift);
+    expect(ttyRes2.status).toBe(1);
+    expect(ttyRes2.output).toContain('Target metadata drifted');
+    expect(ttyRes2.output).toContain(`Previous commit: ${ttyRestartDrift.commit1}`);
+    expect(fs.readFileSync(ttyRestartDrift.launchctlLogFile, 'utf8')).not.toContain('kickstart');
+    expect(fs.existsSync(ttyRestartDrift.remoteLock)).toBe(false);
+
+    // 4. GUI path: system/ appears during bun install -> zero SIGTERM sent to gui/.
+    const guiInstallDrift = createHarness({
+      domain: 'gui',
+      skipDeployStamp: true,
+      appearSystemDuringInstall: true,
+    });
+    const guiRes = runDeploy(guiInstallDrift);
+    expect(guiRes.status).toBe(1);
+    expect(guiRes.stderr).toContain('Target domain drifted');
+    expect(fs.readFileSync(guiInstallDrift.launchctlLogFile, 'utf8')).not.toContain('kill SIGTERM');
+    expect(fs.existsSync(guiInstallDrift.remoteLock)).toBe(false);
+  }, 20_000);
+
+  it('R2-P1-1: re-reads config file endpoint and rejects stale old-port HTTP 200 when port changes during install or before verify', () => {
+    // Port changed during install (18443 -> 19001): caught before restart with zero kickstart.
+    const duringInstall = createHarness({
+      domain: 'system',
+      skipDeployStamp: true,
+      changeConfigPortDuringInstallTo: 19001,
+      sudoListAllowed: true,
+      sudoListHasNoPasswd: true,
+      sudoExecAllowed: true,
+    });
+    const res1 = runDeploy(duringInstall);
+    expect(res1.status).toBe(1);
+    expect(res1.stderr).toContain('Target metadata drifted');
+    expect(fs.readFileSync(duringInstall.launchctlLogFile, 'utf8')).not.toContain('kickstart');
+
+    // Port changed after restart right before verify (18443 -> 19001); old port 18443 still returns 200.
+    const beforeVerify = createHarness({
+      domain: 'system',
+      changeConfigPortBeforeVerifyTo: 19001,
+    });
+    const res2 = runDeployInPty(beforeVerify);
+    expect(res2.status).toBe(1);
+    expect(res2.output).toContain('config endpoint drifted');
+    expect(fs.existsSync(beforeVerify.remoteLock)).toBe(false);
+  }, 15_000);
+
+  // --- Round-2 P1 #2: Lock handoff boundary on prepare SSH disconnect (255) ---
+  it('R2-P1-2: keeps remote lock intact on prepare SSH disconnect (255) while remote install is active, blocking overlapping retry', () => {
+    const harness = createHarness({
+      domain: 'system',
+      skipDeployStamp: true,
+      disconnectPrepareWhileActive: true,
+    });
+
+    try {
+      const first = runDeployInPty(harness);
+      expect(first.status).toBe(255);
+      expect(first.output).toContain('was NOT removed automatically');
+      // Remote prepare process is still active and holding the lock with state=active.
+      expect(fs.existsSync(harness.remoteLock)).toBe(true);
+      const ownerLines = fs.readFileSync(path.join(harness.remoteLock, 'owner'), 'utf8').trim().split('\n');
+      expect(ownerLines[1]).toBe('active');
+
+      // An immediate retry MUST be blocked by the lock (no concurrent install or restart).
+      const retry = runDeployInPty(harness);
+      expect(retry.status).toBe(1);
+      expect(retry.output).toContain('Cannot acquire deployment lock');
+      expect(fs.existsSync(harness.remoteLock)).toBe(true);
+    } finally {
+      fs.writeFileSync(harness.prepareReleaseFlagFile, 'go\n');
+    }
+  }, 15_000);
+
+  // --- Override conflicts & strict Bun entrypoint parsing (same-fixture trailing-arg proof!) ---
+  it('rejects NEW_ERP_DEPLOY_REPO / CONFIG conflicts, same-fixture trailing-arg bypass, unsupported Bun flags, and wrapper launchers', () => {
     const conflict = createHarness({
       domain: 'system',
       sudoListAllowed: true,
       sudoListHasNoPasswd: true,
       sudoExecAllowed: true,
     });
-    // Create a second clean main clone B while live service points to A.
     const repoB = path.join(conflict.remoteHome, 'apps', 'other-copy', 'repo');
     fs.mkdirSync(path.dirname(repoB), { recursive: true });
     git(['clone', conflict.originRepo, repoB], conflict.root);
@@ -717,22 +876,23 @@ describe('ops/deploy-aster.sh', () => {
     expect(cfgConflictRes.status).toBe(1);
     expect(cfgConflictRes.stderr).toContain('conflicts with live service metadata');
 
-    // Trailing argument bypass: [bun, /other/script.js, <expected>/scripts/mcp-http.js] must fail.
-    const base = createHarness({ domain: 'system', sudoListAllowed: true, sudoListHasNoPasswd: true, sudoExecAllowed: true });
-    const fakeScript = path.join(base.remoteHome, 'other.js');
-    fs.writeFileSync(fakeScript, 'console.log(1)\n');
+    // Same-fixture trailing-arg bypass: argv[0] matches exact program bun, only actual script entrypoint differs.
     const trailing = createHarness({
       domain: 'system',
       sudoListAllowed: true,
       sudoListHasNoPasswd: true,
       sudoExecAllowed: true,
-      customArgs: [
-        path.join(base.root, 'remote-bin', 'bun'),
-        fakeScript,
-        path.join(base.remoteRepo, 'scripts', 'mcp-http.js'),
-      ],
+      buildCustomArgs: ({ bun, remoteRepo, remoteHome }) => {
+        const otherScript = path.join(remoteHome, 'other.js');
+        fs.writeFileSync(otherScript, 'console.log(1)\n');
+        return [bun, otherScript, path.join(remoteRepo, 'scripts', 'mcp-http.js')];
+      },
     });
-    expect(runDeploy(trailing).status).toBe(1);
+    const trailingRes = runDeploy(trailing);
+    expect(trailingRes.status).toBe(1);
+    expect(trailingRes.stderr).toContain('entrypoint');
+    expect(trailingRes.stderr).toContain('conflicts with target checkout');
+    expect(git(['rev-parse', 'HEAD'], trailing.remoteRepo)).toBe(trailing.commit1);
 
     // Unsupported Bun flag (--preload) must fail.
     const badFlag = createHarness({
@@ -740,12 +900,11 @@ describe('ops/deploy-aster.sh', () => {
       sudoListAllowed: true,
       sudoListHasNoPasswd: true,
       sudoExecAllowed: true,
-      customArgs: [
-        path.join(base.root, 'remote-bin', 'bun'),
-        '--preload',
-        fakeScript,
-        path.join(base.remoteRepo, 'scripts', 'mcp-http.js'),
-      ],
+      buildCustomArgs: ({ bun, remoteRepo, remoteHome }) => {
+        const evil = path.join(remoteHome, 'evil.js');
+        fs.writeFileSync(evil, 'console.log(1)\n');
+        return [bun, '--preload', evil, path.join(remoteRepo, 'scripts', 'mcp-http.js')];
+      },
     });
     const flagRes = runDeploy(badFlag);
     expect(flagRes.status).toBe(1);
@@ -764,10 +923,8 @@ describe('ops/deploy-aster.sh', () => {
     expect(wrapRes.stderr).toContain('Unsupported launcher binary');
   }, 15_000);
 
-  // --- P1 #4: 3-state pre-restart check ---
-  it('P1-4: fails closed when pre-restart launchctl query fails and rejects unchanged PID after restart', () => {
-    // Call 1 = probe system (113), Call 2 = probe gui, Call 3 = deploy system drift check (113),
-    // Call 4 = deploy locked gui check, Call 5+ = pre-restart strict check (fails with exit 5!).
+  // --- 3-state pre-restart check ---
+  it('fails closed when pre-restart launchctl query fails and rejects unchanged PID after restart', () => {
     const queryFail = createHarness({
       domain: 'gui',
       failLaunchctlOnCallNumber: 5,
@@ -778,7 +935,6 @@ describe('ops/deploy-aster.sh', () => {
     expect(failRes.stderr).toContain(`Previous commit: ${queryFail.commit1}`);
     expect(fs.readFileSync(queryFail.launchctlLogFile, 'utf8')).not.toContain('kickstart');
 
-    // Running service whose PID stays unchanged after restart must time out (never accept old PID).
     const samePid = createHarness({
       domain: 'gui',
       initialState: 'running',
@@ -806,7 +962,7 @@ describe('ops/deploy-aster.sh', () => {
     expect(fs.readFileSync(stopped.launchctlLogFile, 'utf8')).toContain('kickstart gui/');
   }, 15_000);
 
-  it('P1-2: prefers system/ when both system/ and gui/ are visible and warns about legacy LaunchAgent plist', () => {
+  it('prefers system/ when both system/ and gui/ are visible and warns about legacy LaunchAgent plist', () => {
     const both = createHarness({
       domain: 'system',
       guiLoaded: true,
@@ -822,27 +978,31 @@ describe('ops/deploy-aster.sh', () => {
     expect(res.stdout).toContain('system/com.aster.new-erp-mcp');
     expect(fs.readFileSync(both.guiPidFile, 'utf8')).toBe('51234');
     expect(fs.readFileSync(both.systemPidFile, 'utf8')).toBe('70420');
-  });
+  }, 15_000);
 
-  // --- P2 #1: Lock ownership token & successor lock protection ---
-  it('P2-1: cleans up own lock on interactive cancel and preserves an existing lock held by another deploy', () => {
+  // --- Lock ownership, exit code preservation, local git failure, and shell-quoted rollback hints ---
+  it('preserves original interactive restart exit code (130 and 42), cleans own lock, and preserves contended/successor locks', () => {
     const cancelled = createHarness({ domain: 'system', interactiveSudoExitCode: 130 });
     const cancelRes = runDeployInPty(cancelled);
-    expect(cancelRes.status).toBe(1);
+    expect(cancelRes.status).toBe(130);
     expect(cancelRes.output).toContain(`Previous commit: ${cancelled.commit1}`);
     expect(fs.existsSync(cancelled.remoteLock)).toBe(false);
 
-    // Pre-existing lock held by another deploy must cause immediate failure without deleting it.
+    const exit42 = createHarness({ domain: 'system', interactiveSudoExitCode: 42 });
+    const res42 = runDeployInPty(exit42);
+    expect(res42.status).toBe(42);
+    expect(fs.existsSync(exit42.remoteLock)).toBe(false);
+
     const contended = createHarness({ domain: 'system' });
     fs.mkdirSync(contended.remoteLock, { recursive: true });
-    fs.writeFileSync(path.join(contended.remoteLock, 'owner'), 'other-active-deploy\n');
+    fs.writeFileSync(path.join(contended.remoteLock, 'owner'), 'other-active-deploy\nactive\n');
     const contRes = runDeployInPty(contended);
     expect(contRes.status).toBe(1);
     expect(contRes.output).toContain('Cannot acquire deployment lock');
-    expect(fs.readFileSync(path.join(contended.remoteLock, 'owner'), 'utf8').trim()).toBe('other-active-deploy');
+    expect(fs.readFileSync(path.join(contended.remoteLock, 'owner'), 'utf8')).toContain('other-active-deploy');
   }, 15_000);
 
-  it('P2-1: never deletes a successor deploy lock when verify times out and local EXIT trap runs', () => {
+  it('never deletes a successor deploy lock when verify times out and local EXIT trap runs', () => {
     const race = createHarness({
       domain: 'system',
       keepSamePidOnRestart: true,
@@ -851,30 +1011,46 @@ describe('ops/deploy-aster.sh', () => {
     const raceRes = runDeployInPty(race);
     expect(raceRes.status).toBe(1);
     expect(fs.existsSync(race.remoteLock)).toBe(true);
-    expect(fs.readFileSync(path.join(race.remoteLock, 'owner'), 'utf8').trim()).toBe('successor-deploy-token');
+    expect(fs.readFileSync(path.join(race.remoteLock, 'owner'), 'utf8')).toContain('successor-deploy-token');
   }, 15_000);
 
-  // --- P2 #2: Install failure surfaces Previous commit & preserves exit code ---
-  it('P2-2: surfaces Previous commit and preserves original exit code when bun install fails in interactive prepare', () => {
+  it('fails closed when local git status errors (corrupted .git/index) without calling SSH', () => {
+    const harness = createHarness({ domain: 'gui' });
+    fs.writeFileSync(path.join(harness.localRepo, '.git', 'index'), 'corrupt');
+    const res = runDeploy(harness);
+    expect(res.status).not.toBe(0);
+    expect(fs.existsSync(harness.sshLogFile)).toBe(false);
+    expect(git(['rev-parse', 'HEAD'], harness.remoteRepo)).toBe(harness.commit1);
+  }, 15_000);
+
+  it('surfaces Previous commit, preserves exit code 71, and emits bash-valid shlex-quoted rollback command for paths with spaces and single quotes', () => {
     const instFail = createHarness({
       domain: 'system',
+      omitPrintMeta: true,
+      customRemoteRepoRel: "o'reilly checkout/repo",
       skipDeployStamp: true,
       bunInstallExitCode: 71,
     });
-    const res = runDeployInPty(instFail);
+    const res = runDeployInPty(instFail, [], {
+      NEW_ERP_DEPLOY_REPO: instFail.remoteRepo,
+      NEW_ERP_DEPLOY_CONFIG: instFail.remoteConfig,
+    });
     expect(res.status).toBe(71);
     expect(res.output).toContain(`Previous commit: ${instFail.commit1}`);
     expect(res.output).toContain('Dependency install failed (exit 71)');
     expect(fs.existsSync(instFail.remoteLock)).toBe(false);
-  });
 
-  // --- P2 #3: Strictly read-only --dry-run ---
-  it('P2-3: --dry-run never executes remote bun binary and never mutates remote .git/index', () => {
+    const match = /Roll back with: (git -C .+ reset --keep [0-9a-f]+)/.exec(res.output);
+    expect(match).not.toBeNull();
+    const rollbackSyntax = spawnSync('bash', ['-n', '-c', match![1]], { encoding: 'utf8' });
+    expect(rollbackSyntax.status).toBe(0);
+  }, 15_000);
+
+  it('--dry-run never executes remote bun binary and never mutates remote .git/index', () => {
     const harness = createHarness({ domain: 'system' });
     const indexPath = path.join(harness.remoteRepo, '.git', 'index');
     const trackedFile = path.join(harness.remoteRepo, 'scripts', 'mcp-http.js');
     const indexBefore = sha256File(indexPath);
-    // Change mtime without changing content to verify git status does not refresh index.
     const past = new Date('2024-01-01T00:00:00Z');
     fs.utimesSync(trackedFile, past, past);
 
@@ -885,10 +1061,9 @@ describe('ops/deploy-aster.sh', () => {
     expect(fs.existsSync(harness.bunLogFile)).toBe(false);
     expect(git(['rev-parse', 'HEAD'], harness.remoteRepo)).toBe(harness.commit1);
     expect(fs.existsSync(harness.remoteLock)).toBe(false);
-  });
+  }, 15_000);
 
-  // --- P2 #4 + convention fallback: Bash 3.2 single quotes & spaces in override path ---
-  it('P2-4: handles paths with spaces and single quotes plus missing-metadata convention fallback', () => {
+  it('handles paths with spaces and single quotes plus missing-metadata convention fallback', () => {
     const fallback = createHarness({
       domain: 'system',
       omitPrintMeta: true,

@@ -29,30 +29,26 @@ while (( $# > 0 )); do
 done
 
 cd "$(dirname -- "$0")/.."
-[[ -z $(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --untracked-files=normal) ]] || {
+local_status=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain=v1 --untracked-files=normal)
+if [[ -n $local_status ]]; then
   echo 'Local checkout has changes. Commit and push the release first.' >&2
   exit 1
-}
+fi
 
 expected=$(git rev-parse HEAD)
 published=$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code origin refs/heads/main)
-[[ $published == "$expected"$'\t'refs/heads/main ]] || {
+if [[ $published != "$expected"$'\t'refs/heads/main ]]; then
   echo "Local HEAD $expected differs from origin/main. Sync and push before deploying." >&2
   exit 1
-}
+fi
 
 shell_quote() {
   local q="'"
   printf "'%s'" "${1//$q/$q\\$q$q}"
 }
 
-run_remote() {
-  local remote_cmd="/usr/bin/python3 -" arg
-  for arg in "$@"; do
-    remote_cmd+=" $(shell_quote "$arg")"
-  done
-  ssh -o BatchMode=yes aster "$remote_cmd" <<'REMOTE'
-import json, os, plistlib, re, shutil, subprocess, sys, time
+IFS= read -r -d '' REMOTE_PY <<'REMOTE' || true
+import json, os, plistlib, re, shlex, shutil, subprocess, sys, time
 from urllib.parse import urlparse
 
 LABEL = "com.aster.new-erp-mcp"
@@ -69,6 +65,14 @@ os.environ["GIT_TERMINAL_PROMPT"] = "0"
 def fail(msg, code=1):
     sys.stderr.write(f"{msg}\n")
     sys.exit(code)
+
+def rollback_hint(repo, prev_commit):
+    if not prev_commit:
+        return ""
+    hint = f"\nPrevious commit: {prev_commit}"
+    if repo:
+        hint += f"\nRoll back with: git -C {shlex.quote(repo)} reset --keep {prev_commit}"
+    return hint
 
 def sanitize(text):
     for line in (text or "").splitlines():
@@ -129,7 +133,7 @@ def classify_state(meta):
         return "confirmed_stopped", ""
     return "query_failed", ""
 
-def query_strict(service, retries=3, prev_commit=""):
+def query_strict(service, retries=3, prev_commit="", repo=""):
     last_proc, last_meta = None, None
     for i in range(retries):
         proc = run_cmd([LAUNCHCTL, "print", service])
@@ -142,14 +146,14 @@ def query_strict(service, retries=3, prev_commit=""):
                 return meta, st, pid
         if i + 1 < retries:
             time.sleep(0.2)
-    suffix = f"\nPrevious commit: {prev_commit}" if prev_commit else ""
+    suffix = rollback_hint(repo, prev_commit)
     if last_proc and last_proc.returncode != 0:
         fail(f"launchctl print {service} failed (exit {last_proc.returncode}): {sanitize(last_proc.stderr or last_proc.stdout)}{suffix}")
     fail(f"Cannot determine service state for {service} (state={last_meta['state']!r}, pid={last_meta['pid']!r}).{suffix}")
 
-def extract_bun_entry(args, service):
+def extract_bun_entry(args, service, suffix=""):
     if len(args) < 2:
-        fail(f"Service arguments for {service} are incomplete.")
+        fail(f"Service arguments for {service} are incomplete.{suffix}")
     bun_arg, i = args[0], 1
     while i < len(args):
         tok = args[i]
@@ -157,19 +161,19 @@ def extract_bun_entry(args, service):
             i += 1
         elif tok == "--env-file":
             if i + 1 >= len(args):
-                fail(f"Malformed --env-file argument in {service}.")
+                fail(f"Malformed --env-file argument in {service}.{suffix}")
             i += 2
         elif tok == "run":
             if i + 1 >= len(args) or args[i + 1].startswith("-"):
-                fail(f"Missing or invalid script entrypoint after 'bun run' in {service}.")
+                fail(f"Missing or invalid script entrypoint after 'bun run' in {service}.{suffix}")
             return bun_arg, args[i + 1]
         elif tok.startswith("-"):
-            fail(f"Unsupported Bun flag in {service} arguments: {tok}")
+            fail(f"Unsupported Bun flag in {service} arguments: {tok}{suffix}")
         else:
             return bun_arg, tok
-    fail(f"Cannot determine entrypoint script from {service} arguments.")
+    fail(f"Cannot determine entrypoint script from {service} arguments.{suffix}")
 
-def parse_endpoint(cfg):
+def parse_endpoint(cfg, suffix=""):
     try:
         with open(cfg, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -185,21 +189,21 @@ def parse_endpoint(cfg):
             host = f"{host}:{u.port}"
         return port, host
     except Exception:
-        fail(f"Failed to parse valid port and publicUrl from {cfg}.")
+        fail(f"Failed to parse valid port and publicUrl from {cfg}.{suffix}")
 
-def assert_no_system_drift(sys_plist, locked_service):
+def assert_no_system_drift(sys_plist, locked_service, suffix=""):
     proc = run_cmd([LAUNCHCTL, "print", SYSTEM_SERVICE])
     if proc.returncode == 0 or os.path.isfile(sys_plist):
-        fail(f"Target domain drifted: {SYSTEM_SERVICE} appeared while locked to {locked_service}.")
+        fail(f"Target domain drifted: {SYSTEM_SERVICE} appeared while locked to {locked_service}.{suffix}")
     if not is_not_found(proc):
-        fail(f"launchctl print {SYSTEM_SERVICE} failed while verifying lock (exit {proc.returncode}): {sanitize(proc.stderr or proc.stdout)}")
+        fail(f"launchctl print {SYSTEM_SERVICE} failed while verifying lock (exit {proc.returncode}): {sanitize(proc.stderr or proc.stdout)}{suffix}")
 
-def merge_meta(name, first, second):
+def merge_meta(name, first, second, suffix=""):
     if first and second and canon(first) != canon(second):
-        fail(f"Conflicting {name} ({first} != {second}).")
+        fail(f"Conflicting {name} ({first} != {second}).{suffix}")
     return first or second
 
-def pick_path(label, ov, live, fallback, kind):
+def pick_path(label, ov, live, fallback, kind, suffix=""):
     checks = {
         "dir": os.path.isdir,
         "exec": lambda p: os.path.isfile(p) and os.access(p, os.X_OK),
@@ -208,31 +212,35 @@ def pick_path(label, ov, live, fallback, kind):
     ok = checks[kind]
     if ov:
         if not ok(ov):
-            fail(f"{label} is not accessible: {ov}")
+            fail(f"{label} is not accessible: {ov}{suffix}")
         if live and canon(live) != canon(ov):
-            fail(f"{label} ({canon(ov)}) conflicts with live service metadata ({live}).")
+            fail(f"{label} ({canon(ov)}) conflicts with live service metadata ({live}).{suffix}")
     val = ov or live or fallback
     if not val or not ok(val):
-        fail(f"Cannot resolve valid {label}: {val or '<empty>'}")
+        fail(f"Cannot resolve valid {label}: {val or '<empty>'}{suffix}")
     return canon(val)
 
-def assert_live_meta_matches(meta, locked):
+def assert_live_meta_matches(meta, locked, suffix=""):
     s, repo, entry, bun, cfg = locked["service"], locked["repo"], locked["entry"], locked["bun"], locked["config"]
     for label, val, expected in (("working directory", meta["workdir"], repo), ("program", meta["program"], bun), ("config", meta["config"], cfg)):
         if val and canon(val) != expected:
-            fail(f"Service {s} {label} drifted ({val} != {expected}).")
+            fail(f"Service {s} {label} drifted ({val} != {expected}).{suffix}")
     if meta["args"]:
-        cb, ce = extract_bun_entry(meta["args"], s)
+        cb, ce = extract_bun_entry(meta["args"], s, suffix)
         if canon(cb) != bun:
-            fail(f"Service {s} argv[0] drifted ({cb} != {bun}).")
+            fail(f"Service {s} argv[0] drifted ({cb} != {bun}).{suffix}")
         if canon(abs_under(meta["workdir"] or repo, ce)) != entry:
-            fail(f"Service {s} entrypoint drifted ({ce} != {entry}).")
+            fail(f"Service {s} entrypoint drifted ({ce} != {entry}).{suffix}")
+    cur_port, cur_host = parse_endpoint(cfg, suffix)
+    if (cur_port, cur_host) != (locked["port"], locked["host"]):
+        fail(f"Service {s} config endpoint drifted ({cur_host}:{cur_port} != {locked['host']}:{locked['port']}).{suffix}")
 
-def resolve_target(phase, overrides, locked):
+def resolve_target(phase, overrides, locked, prev_commit=""):
     uid = os.getuid()
     sys_plist = os.path.join(LAUNCHDAEMONS_DIR, f"{LABEL}.plist")
     gui_service = f"gui/{uid}/{LABEL}"
     gui_plist = os.path.join(HOME, "Library", "LaunchAgents", f"{LABEL}.plist")
+    suffix = rollback_hint(locked["repo"] if locked else "", prev_commit)
 
     if phase == "probe":
         proc = run_cmd([LAUNCHCTL, "print", SYSTEM_SERVICE])
@@ -261,12 +269,12 @@ def resolve_target(phase, overrides, locked):
                 fail(f"Cannot determine service state for {service} (state={meta['state']!r}, pid={meta['pid']!r}).")
     else:
         if uid != locked["uid"]:
-            fail(f"Remote UID changed from {locked['uid']} to {uid}.")
+            fail(f"Remote UID changed from {locked['uid']} to {uid}.{suffix}")
         service = locked["service"]
         plist = sys_plist if service.startswith("system/") else gui_plist
         if service.startswith("gui/"):
-            assert_no_system_drift(sys_plist, service)
-        meta, svc_state, svc_pid = query_strict(service)
+            assert_no_system_drift(sys_plist, service, suffix)
+        meta, svc_state, svc_pid = query_strict(service, prev_commit=prev_commit, repo=locked["repo"])
 
     pdata = None
     if os.path.isfile(plist) and os.access(plist, os.R_OK):
@@ -275,50 +283,50 @@ def resolve_target(phase, overrides, locked):
                 loaded = plistlib.load(f)
             pdata = loaded if isinstance(loaded, dict) else None
         except Exception as exc:
-            fail(f"Failed to parse readable plist {plist}: {sanitize(str(exc))}")
+            fail(f"Failed to parse readable plist {plist}: {sanitize(str(exc))}{suffix}")
 
     p_wd = str(pdata.get("WorkingDirectory") or "") if pdata else ""
     p_args = [str(x) for x in pdata.get("ProgramArguments", [])] if pdata and isinstance(pdata.get("ProgramArguments"), list) else []
     p_cfg = str((pdata.get("EnvironmentVariables") or {}).get("NEW_ERP_HTTP_CONFIG") or "") if pdata and isinstance(pdata.get("EnvironmentVariables"), dict) else ""
 
-    live_wd = merge_meta("WorkingDirectory", meta["workdir"], p_wd)
-    live_arg_bun, live_entry = extract_bun_entry(meta["args"], service) if meta["args"] else ("", "")
+    live_wd = merge_meta("WorkingDirectory", meta["workdir"], p_wd, suffix)
+    live_arg_bun, live_entry = extract_bun_entry(meta["args"], service, suffix) if meta["args"] else ("", "")
     if p_args:
-        pb, pe = extract_bun_entry(p_args, service)
-        live_arg_bun = merge_meta("argv[0]", live_arg_bun, pb)
+        pb, pe = extract_bun_entry(p_args, service, suffix)
+        live_arg_bun = merge_meta("argv[0]", live_arg_bun, pb, suffix)
         if live_entry:
-            merge_meta("entrypoint", abs_under(live_wd or HOME, live_entry), abs_under(p_wd or live_wd or HOME, pe))
+            merge_meta("entrypoint", abs_under(live_wd or HOME, live_entry), abs_under(p_wd or live_wd or HOME, pe), suffix)
         live_entry = live_entry or pe
-    live_bun = merge_meta("program/argv[0]", meta["program"], live_arg_bun)
-    live_cfg = merge_meta("NEW_ERP_HTTP_CONFIG", meta["config"], p_cfg)
+    live_bun = merge_meta("program/argv[0]", meta["program"], live_arg_bun, suffix)
+    live_cfg = merge_meta("NEW_ERP_HTTP_CONFIG", meta["config"], p_cfg, suffix)
 
-    repo = pick_path("NEW_ERP_DEPLOY_REPO", overrides["repo"], live_wd, os.path.join(HOME, "apps", "new-erp-mcp", "repo"), "dir")
+    repo = pick_path("NEW_ERP_DEPLOY_REPO", overrides["repo"], live_wd, os.path.join(HOME, "apps", "new-erp-mcp", "repo"), "dir", suffix)
     root = os.path.dirname(repo) if os.path.basename(repo) == "repo" else canon(os.path.join(HOME, "apps", "new-erp-mcp"))
 
     top = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=repo, ro_git=True)
     br = run_cmd(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, ro_git=True)
     if top.returncode != 0 or canon(top.stdout.strip()) != repo or br.stdout.strip() != "main":
-        fail(f"Expected a Git checkout of main at {repo}.")
+        fail(f"Expected a Git checkout of main at {repo}.{suffix}")
 
     entry = os.path.join(repo, "scripts", "mcp-http.js")
     if not os.path.isfile(entry):
-        fail(f"Expected entrypoint file does not exist: {entry}")
+        fail(f"Expected entrypoint file does not exist: {entry}{suffix}")
     if live_entry and canon(abs_under(live_wd or repo, live_entry)) != entry:
-        fail(f"Service {service} entrypoint ({live_entry}) conflicts with target checkout ({entry}).")
+        fail(f"Service {service} entrypoint ({live_entry}) conflicts with target checkout ({entry}).{suffix}")
 
     if service.startswith("gui/"):
         if (pdata is not None and pdata.get("KeepAlive") is not True) or (pdata is None and "keepalive" not in meta["props"]):
-            fail(f"LaunchAgent {service} must have KeepAlive enabled.")
+            fail(f"LaunchAgent {service} must have KeepAlive enabled.{suffix}")
 
-    bun = pick_path("NEW_ERP_DEPLOY_BUN", overrides["bun"], live_bun, shutil.which("bun") or "", "exec")
+    bun = pick_path("NEW_ERP_DEPLOY_BUN", overrides["bun"], live_bun, shutil.which("bun") or "", "exec", suffix)
     if os.path.basename(bun) != "bun":
-        fail(f"Unsupported launcher binary for {service} (expected bun): {bun}")
+        fail(f"Unsupported launcher binary for {service} (expected bun): {bun}{suffix}")
 
-    config = pick_path("NEW_ERP_DEPLOY_CONFIG", overrides["config"], live_cfg, os.path.join(root, "private", "server.json"), "read")
-    port, host = parse_endpoint(config)
+    config = pick_path("NEW_ERP_DEPLOY_CONFIG", overrides["config"], live_cfg, os.path.join(root, "private", "server.json"), "read", suffix)
+    port, host = parse_endpoint(config, suffix)
     snap = {"service": service, "uid": uid, "repo": repo, "entry": entry, "bun": bun, "config": config, "port": port, "host": host, "lock": os.path.join(root, ".deploy.lock")}
     if phase != "probe" and snap != locked:
-        fail("Target metadata drifted from preflight snapshot; aborting deployment.")
+        fail(f"Target metadata drifted from preflight snapshot; aborting deployment.{suffix}")
     return snap, svc_state, svc_pid
 
 def check_sudo_noninteractive(service):
@@ -331,45 +339,62 @@ def check_sudo_noninteractive(service):
     has_nopasswd = any(t.startswith("Options:") and re.search(r"(?:^|[\s,])!authenticate(?:[\s,]|$)", t) for t in lines)
     return "yes" if (has_cmd and has_nopasswd) else "no"
 
+def write_lock_owner(lock_dir, token, state):
+    tmp = os.path.join(lock_dir, f".owner.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{token}\n{state}\n")
+    os.replace(tmp, os.path.join(lock_dir, "owner"))
+
+def read_lock_owner(lock_dir):
+    try:
+        with open(os.path.join(lock_dir, "owner"), "r", encoding="utf-8") as f:
+            lines = [line.strip() for line in f.read().splitlines() if line.strip()]
+        if not lines:
+            return "", ""
+        return lines[0], (lines[1] if len(lines) > 1 else "active")
+    except OSError:
+        return "", ""
+
 def acquire_lock(lock_dir, token):
     try:
         os.mkdir(lock_dir)
     except OSError:
         fail(f"Cannot acquire deployment lock {lock_dir}. Check for an active deployment.")
-    with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as f:
-        f.write(f"{token}\n")
+    write_lock_owner(lock_dir, token, "active")
 
-def release_lock(lock_dir, token):
-    owner_file = os.path.join(lock_dir, "owner")
+def release_lock(lock_dir, token, require_handed_off=False):
+    owner, state = read_lock_owner(lock_dir)
+    if owner != token:
+        return
+    if require_handed_off and state != "handed_off":
+        return
     try:
-        with open(owner_file, "r", encoding="utf-8") as f:
-            owner = f.read().strip()
-        if owner == token:
-            os.remove(owner_file)
-            os.rmdir(lock_dir)
+        os.remove(os.path.join(lock_dir, "owner"))
+        os.rmdir(lock_dir)
     except OSError:
         pass
 
 def wait_for_health(locked, old_state, old_pid, old_commit):
     service, repo, port, host = locked["service"], locked["repo"], locked["port"], locked["host"]
     root, sys_plist = os.path.dirname(locked["lock"]), os.path.join(LAUNCHDAEMONS_DIR, f"{LABEL}.plist")
+    suffix = rollback_hint(repo, old_commit)
     deadline = time.monotonic() + HEALTH_TIMEOUT
     while time.monotonic() < deadline:
         if service.startswith("gui/"):
-            assert_no_system_drift(sys_plist, service)
+            assert_no_system_drift(sys_plist, service, suffix)
         proc = run_cmd([LAUNCHCTL, "print", service])
         if proc.returncode == 0:
             meta = parse_print(proc.stdout)
             state, pid = classify_state(meta)
             if state == "running" and (old_state != "running" or pid != old_pid):
-                assert_live_meta_matches(meta, locked)
+                assert_live_meta_matches(meta, locked, suffix)
                 health = run_cmd([CURL, "--noproxy", "*", "--max-time", "2", "-fsS", "-H", f"Host: {host}", "-w", "\n%{http_code}", f"http://127.0.0.1:{port}/healthz"])
                 if health.returncode == 0 and health.stdout == '{"ok":true}\n200':
                     sys.stdout.write(f'Service PID: {pid}\nGET /healthz: HTTP 200 {{"ok":true}}\n')
                     sys.stdout.write(run_cmd(["git", "status", "--short", "--branch"], cwd=repo, ro_git=True).stdout)
                     return
         time.sleep(1)
-    fail(f"Health check timed out for {service}. Check {root}/logs and roll back to {old_commit} if needed.")
+    fail(f"Health check timed out for {service}. Check {shlex.quote(os.path.join(root, 'logs'))} and roll back if needed.{suffix}")
 
 def main():
     phase, expected, ov_repo, ov_bun, ov_cfg, lock_token, locked_json = sys.argv[1:8]
@@ -379,7 +404,7 @@ def main():
 
     if phase == "unlock":
         if locked and locked.get("lock") and lock_token:
-            release_lock(locked["lock"], lock_token)
+            release_lock(locked["lock"], lock_token, require_handed_off=True)
         return
 
     if phase == "probe":
@@ -396,13 +421,21 @@ def main():
         )
         return
 
+    if phase == "restart":
+        owner, state = read_lock_owner(locked["lock"])
+        if owner != lock_token or state != "handed_off":
+            fail(f"Deployment lock {locked['lock']} is not handed off to this session (owner={lock_token}).{rollback_hint(locked['repo'], old_commit_arg)}")
+        resolve_target("restart", overrides, locked, prev_commit=old_commit_arg)
+        res = subprocess.run([SUDO, "/bin/launchctl", "kickstart", "-k", locked["service"]])
+        sys.exit(res.returncode)
+
     if phase == "verify":
         try:
             if os.getuid() != locked["uid"]:
-                fail(f"Remote UID changed from {locked['uid']} to {os.getuid()}.")
+                fail(f"Remote UID changed from {locked['uid']} to {os.getuid()}.{rollback_hint(locked['repo'], old_commit_arg)}")
             wait_for_health(locked, old_state_arg, old_pid_arg, old_commit_arg)
         finally:
-            release_lock(locked["lock"], lock_token)
+            release_lock(locked["lock"], lock_token, require_handed_off=True)
         return
 
     if phase not in ("deploy", "prepare"):
@@ -439,40 +472,50 @@ def main():
         else:
             inst = subprocess.run([bun, "install", "--production", "--frozen-lockfile"], cwd=repo, stdout=out, stderr=sys.stderr)
             if inst.returncode != 0:
-                fail(f"Dependency install failed (exit {inst.returncode}) after updating checkout from {old} to {target}.\nPrevious commit: {old}\nRoll back with: git -C {repo} reset --keep {old}", inst.returncode)
+                fail(f"Dependency install failed (exit {inst.returncode}) after updating checkout from {old} to {target}.{rollback_hint(repo, old)}", inst.returncode)
             os.makedirs(os.path.dirname(stamp), exist_ok=True)
             with open(stamp, "w", encoding="utf-8") as f:
                 f.write(f"{inputs}\n")
 
-        _, pre_state, pre_pid = query_strict(service, prev_commit=old)
+        # Full target & endpoint re-verification right before restart/handoff.
+        _, pre_state, pre_pid = resolve_target(phase, overrides, locked, prev_commit=old)
         if phase == "prepare":
-            sys.stdout.write(f"old_commit={old}\nold_state={pre_state}\nold_pid={pre_pid}\n")
+            write_lock_owner(locked["lock"], lock_token, "handed_off")
             keep_lock = True
+            sys.stdout.write(f"handoff=ready\nold_commit={old}\nold_state={pre_state}\nold_pid={pre_pid}\n")
+            sys.stdout.flush()
             return
 
         if service.startswith("system/"):
             sys.stdout.write(f"Restarting {service} via non-interactive sudo launchctl kickstart -k (state={pre_state}, PID={pre_pid or 'none'}).\n"); sys.stdout.flush()
             res = subprocess.run([SUDO, "-n", "/bin/launchctl", "kickstart", "-k", service])
             if res.returncode != 0:
-                fail(f"Non-interactive sudo restart failed (exit {res.returncode}) for {service}.\nPrevious commit: {old}\nDeployed checkout: {target}\nComplete restart manually with:\n  ssh -t aster 'sudo /bin/launchctl kickstart -k {service}'", res.returncode)
+                fail(f"Non-interactive sudo restart failed (exit {res.returncode}) for {service}.\nDeployed checkout: {target}{rollback_hint(repo, old)}\nComplete restart manually with:\n  ssh -t aster 'sudo /bin/launchctl kickstart -k {service}'", res.returncode)
         elif pre_state == "running":
             sys.stdout.write(f"Restarting {service} gracefully (PID {pre_pid}).\n"); sys.stdout.flush()
             r = run_cmd([LAUNCHCTL, "kill", "SIGTERM", service])
             if r.returncode != 0:
-                fail(f"launchctl kill SIGTERM {service} failed (exit {r.returncode}): {sanitize(r.stderr or r.stdout)}\nPrevious commit: {old}", r.returncode)
+                fail(f"launchctl kill SIGTERM {service} failed (exit {r.returncode}): {sanitize(r.stderr or r.stdout)}{rollback_hint(repo, old)}", r.returncode)
         else:
             sys.stdout.write(f"Starting {service} (confirmed stopped).\n"); sys.stdout.flush()
             r = run_cmd([LAUNCHCTL, "kickstart", service])
             if r.returncode != 0:
-                fail(f"launchctl kickstart {service} failed (exit {r.returncode}): {sanitize(r.stderr or r.stdout)}\nPrevious commit: {old}", r.returncode)
+                fail(f"launchctl kickstart {service} failed (exit {r.returncode}): {sanitize(r.stderr or r.stdout)}{rollback_hint(repo, old)}", r.returncode)
 
         wait_for_health(locked, pre_state, pre_pid, old)
     finally:
         if not keep_lock:
-            release_lock(locked["lock"], lock_token)
+            release_lock(locked["lock"], lock_token, require_handed_off=False)
 
 main()
 REMOTE
+
+run_remote() {
+  local remote_cmd="/usr/bin/python3 -" arg
+  for arg in "$@"; do
+    remote_cmd+=" $(shell_quote "$arg")"
+  done
+  ssh -o BatchMode=yes aster "$remote_cmd" <<<"$REMOTE_PY"
 }
 
 ov_repo=${NEW_ERP_DEPLOY_REPO:-}
@@ -525,7 +568,8 @@ if [[ $remote_domain == gui || $remote_sudo_n == yes ]]; then
   exit 0
 fi
 
-need_remote_unlock=1
+# Local trap only releases locks explicitly handed off after remote prepare finishes.
+need_remote_unlock=0
 cleanup_remote_lock() {
   if [[ $need_remote_unlock -eq 1 ]]; then
     run_remote unlock "$expected" "" "" "" "$lock_token" "$locked_json" >/dev/null 2>&1 || \
@@ -539,27 +583,40 @@ trap 'exit 143' TERM
 
 prepare_rc=0
 prepare_out=$(run_remote prepare "$expected" "$ov_repo" "$ov_bun" "$ov_cfg" "$lock_token" "$locked_json") || prepare_rc=$?
-[[ $prepare_rc -eq 0 ]] || exit "$prepare_rc"
+if [[ $prepare_rc -ne 0 ]]; then
+  if [[ $prepare_rc -eq 255 ]]; then
+    printf 'SSH connection dropped during remote prepare (exit 255). Remote prepare may still be running; deployment lock (owner %s) was NOT removed automatically. Verify no deploy process is active on aster before inspecting the checkout and lock.\n' "$lock_token" >&2
+  fi
+  exit "$prepare_rc"
+fi
 
-prep_old_commit='' prep_old_state='' prep_old_pid=''
+prep_handoff='' prep_old_commit='' prep_old_state='' prep_old_pid=''
 while IFS='=' read -r k v; do
   case "$k" in
+    handoff) prep_handoff=$v ;;
     old_commit) prep_old_commit=$v ;;
     old_state) prep_old_state=$v ;;
     old_pid) prep_old_pid=$v ;;
   esac
 done <<<"$prepare_out"
 
-if [[ -z $prep_old_commit || ( $prep_old_state != running && $prep_old_state != confirmed_stopped ) ]]; then
-  printf 'Remote prepare response was incomplete; verify checkout and lock owner %s on aster.\n' "$lock_token" >&2
+if [[ $prep_handoff != ready || -z $prep_old_commit || ( $prep_old_state != running && $prep_old_state != confirmed_stopped ) ]]; then
+  printf 'Remote prepare handoff was incomplete; deployment lock (owner %s) was NOT removed automatically. Verify no deploy process is active on aster before inspecting the checkout and lock.\n' "$lock_token" >&2
   exit 1
 fi
+need_remote_unlock=1
 
 printf 'Restarting %s via interactive sudo (state=%s, PID=%s).\n' "$remote_service" "$prep_old_state" "${prep_old_pid:-none}"
-if ! ssh -t -o BatchMode=yes aster "sudo /bin/launchctl kickstart -k $remote_service"; then
-  printf 'Interactive sudo restart failed or was cancelled for %s.\nCode on aster is already at %s (Previous commit: %s).\nComplete the restart manually with:\n  ssh -t aster '\''sudo /bin/launchctl kickstart -k %s'\''\n' \
-    "$remote_service" "$expected" "$prep_old_commit" "$remote_service" >&2
-  exit 1
+restart_cmd="/usr/bin/python3 -c $(shell_quote "$REMOTE_PY")"
+for arg in restart "$expected" "$ov_repo" "$ov_bun" "$ov_cfg" "$lock_token" "$locked_json" "$prep_old_state" "$prep_old_pid" "$prep_old_commit"; do
+  restart_cmd+=" $(shell_quote "$arg")"
+done
+restart_rc=0
+ssh -t -o BatchMode=yes aster "$restart_cmd" || restart_rc=$?
+if [[ $restart_rc -ne 0 ]]; then
+  printf 'Interactive restart failed or was cancelled (exit %s) for %s.\nCode on aster is already at %s (Previous commit: %s).\nComplete the restart manually with:\n  ssh -t aster '\''sudo /bin/launchctl kickstart -k %s'\''\n' \
+    "$restart_rc" "$remote_service" "$expected" "$prep_old_commit" "$remote_service" >&2
+  exit "$restart_rc"
 fi
 
 run_remote verify "$expected" "$ov_repo" "$ov_bun" "$ov_cfg" "$lock_token" "$locked_json" "$prep_old_state" "$prep_old_pid" "$prep_old_commit"
