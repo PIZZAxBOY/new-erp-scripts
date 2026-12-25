@@ -82,6 +82,10 @@ const loaders: Record<string, () => Promise<OperationModule>> = {
   'logistics-channel-list.ts': () => import('./logistics-channel-list.ts') as Promise<OperationModule>,
   'product-declaration-list.ts': () => import('./product-declaration-list.ts') as Promise<OperationModule>,
   'erp-options.ts': () => import('./erp-options.ts') as Promise<OperationModule>,
+  'packing-freeze-export.ts': () => import('./packing-freeze-export.ts') as Promise<OperationModule>,
+  'product-declaration-archive-export.ts': () => import('./product-declaration-archive-export.ts') as Promise<OperationModule>,
+  'product-unfinished-purchase-list.ts': () => import('./product-unfinished-purchase-list.ts') as Promise<OperationModule>,
+  'material-unfinished-purchase-list.ts': () => import('./material-unfinished-purchase-list.ts') as Promise<OperationModule>,
 };
 
 const hiddenArgs = new Set(['username', 'password', 'token', 'output']);
@@ -198,19 +202,102 @@ const registry = new Map<string, RegistryEntry>([
   ['logistics_channel_list', { name: 'logistics_channel_list', description: '查询物流渠道与运输方式', effect: 'read', load: loaders['logistics-channel-list.ts'] }],
   ['product_declaration_list', { name: 'product_declaration_list', description: '查询商品申报主数据', effect: 'read', load: loaders['product-declaration-list.ts'] }],
   ['erp_options', { name: 'erp_options', description: '读取实时仓库、状态等枚举', effect: 'read', load: loaders['erp-options.ts'] }],
+  ['export_packing_freeze', {
+    name: 'export_packing_freeze',
+    description: '导出调库冻结 XLSX',
+    effect: 'export',
+    load: loaders['packing-freeze-export.ts'],
+    keywords: ['调库', '冻结', '调库冻结', '导出', 'xlsx', 'zip', 'export', 'freeze', 'packing'],
+  }],
+  ['export_product_declaration_archive', {
+    name: 'export_product_declaration_archive',
+    description: '导出商品申报归档 XLSX',
+    effect: 'export',
+    load: loaders['product-declaration-archive-export.ts'],
+    keywords: ['申报', '归档', '申报归档', '导出', 'xlsx', 'export', 'declaration', 'archive'],
+  }],
+  ['product_unfinished_purchase_list', {
+    name: 'product_unfinished_purchase_list',
+    description: '查询成品采购未完成列表',
+    effect: 'read',
+    load: loaders['product-unfinished-purchase-list.ts'],
+    keywords: ['采购', '成品采购', '未完成', 'procurement', 'purchase', 'product'],
+  }],
+  ['product_unfinished_purchase_pages', {
+    name: 'product_unfinished_purchase_pages',
+    description: '逐页读取成品采购未完成记录并输出 NDJSON',
+    effect: 'stream',
+    load: loaders['product-unfinished-purchase-list.ts'],
+    method: 'pages',
+    omitArgs: ['fetchAll'],
+    keywords: ['采购', '成品采购', '未完成', '分页', 'stream', 'procurement', 'purchase', 'product'],
+  }],
+  ['material_unfinished_purchase_list', {
+    name: 'material_unfinished_purchase_list',
+    description: '查询素材采购未完成列表',
+    effect: 'read',
+    load: loaders['material-unfinished-purchase-list.ts'],
+    keywords: ['采购', '素材采购', '物料采购', '未完成', 'procurement', 'purchase', 'material'],
+  }],
+  ['material_unfinished_purchase_pages', {
+    name: 'material_unfinished_purchase_pages',
+    description: '逐页读取素材采购未完成记录并输出 NDJSON',
+    effect: 'stream',
+    load: loaders['material-unfinished-purchase-list.ts'],
+    method: 'pages',
+    omitArgs: ['fetchAll'],
+    keywords: ['采购', '素材采购', '物料采购', '未完成', '分页', 'stream', 'procurement', 'purchase', 'material'],
+  }],
 ]);
+
+const uniqueNonEmptyStringArray = z
+  .array(z.string().trim().min(1).regex(/^[^\s\x00-\x1f]+$/, 'value must not contain whitespace or control characters'))
+  .min(1)
+  .refine((items) => new Set(items).size === items.length, 'items must be unique');
+
+const uniqueOptionalStringArray = z
+  .array(z.string().trim().min(1).regex(/^[^\s\x00-\x1f]+$/, 'value must not contain whitespace or control characters'))
+  .refine((items) => new Set(items).size === items.length, 'items must be unique');
 
 registry.set('export_game_products', {
   name: 'export_game_products',
   description: '导出在用或停用商品 XLSX',
   effect: 'export',
   api: 'exportGameProducts',
-  schema: z.strictObject({
-    fields: z.array(z.string().trim().min(1)).min(1)
-      .refine((fields) => new Set(fields).size === fields.length, 'fields must be unique')
-      .default(['sku', 'name_cn', 'price']).describe('ERP 导出字段名；非空且不重复'),
-    disused: z.boolean().default(false).describe('导出停用商品'),
-  }),
+  schema: z
+    .strictObject({
+      fields: uniqueNonEmptyStringArray
+        .optional()
+        .describe('ERP basic 导出字段名；非空且不重复；默认 ["sku","name_cn","price"]'),
+      fieldSections: z
+        .strictObject({
+          basic: uniqueOptionalStringArray.optional(),
+          sales: uniqueOptionalStringArray.optional(),
+          inventory: uniqueOptionalStringArray.optional(),
+          attribute: uniqueOptionalStringArray.optional(),
+          warehouse: uniqueOptionalStringArray.optional(),
+        })
+        .optional()
+        .describe('按分组指定 ERP 导出字段（basic/sales/inventory/attribute/warehouse）'),
+      inventoryTypes: uniqueOptionalStringArray
+        .optional()
+        .describe('库存类型筛选列表，如 ["DS","YOZS","SZYO"]'),
+      disused: z.boolean().default(false).describe('导出停用商品'),
+    })
+    .superRefine((value, context) => {
+      if (value.fields !== undefined && value.fieldSections?.basic !== undefined) {
+        context.addIssue({ code: 'custom', message: 'cannot specify both fields and fieldSections.basic' });
+      }
+      if (value.fieldSections !== undefined) {
+        const count = Object.values(value.fieldSections).reduce((sum, list) => sum + (list?.length ?? 0), 0);
+        if (count === 0 && value.fields === undefined) {
+          context.addIssue({ code: 'custom', message: 'fieldSections must select at least one export field' });
+        }
+      }
+    })
+    .transform((value) => (value.fields === undefined && value.fieldSections === undefined
+      ? { ...value, fields: ['sku', 'name_cn', 'price'] }
+      : value)),
 });
 
 registry.set('export_outer_packages', {
@@ -306,7 +393,7 @@ function requirementsFor(entry: RegistryEntry, args: ArgSpec[]): string[] {
     requirements.push('远程账号池启用后，超过 singleAccountDays 且未带 taskId 的新导出按月分段并行，合并为一个工作簿；单段保持 ERP 原 XLSX。带 taskId 的恢复不分流。各段须只有一张工作表且首行表头一致。任一段失败或表头不一致时不返回部分文件，多段结果也不保存可单独恢复的 taskId。');
   }
   if (entry.name === 'export_game_products') {
-    requirements.push('fields accepts nonempty unique ERP field names; the three defaults are examples, not an allowlist.');
+    requirements.push('fields accepts nonempty unique ERP field names; fieldSections supports basic/sales/inventory/attribute/warehouse groups; inventoryTypes filters ERP inventory_type.');
   }
   const scope: Record<string, string> = {
     market_order_list: '保留 ERP 原始行及顺序，同页同 ID 且所有字段相同的行也会保留。totalCount 和 fetchedCount 按行计数，统计订单数时需按 ID 去重。同 ID 内容冲突或跨页重复时查询失败。',
@@ -353,7 +440,14 @@ export async function getOperation(name: string): Promise<OperationDefinition> {
       const options = schema.parse(params) as Record<string, unknown>;
       if (entry.api) {
         const apiName = entry.api;
-        return import('./index.ts').then((api) => (api[apiName] as (opts: Record<string, unknown>) => unknown)(options));
+        const callOptions: Record<string, unknown> = { ...options };
+        if (typeof hooks.outputPath === 'string' && hooks.outputPath.trim()) {
+          callOptions.outputPath = hooks.outputPath;
+        }
+        if (typeof hooks.onProgress === 'function') {
+          callOptions.onProgress = hooks.onProgress;
+        }
+        return import('./index.ts').then((api) => (api[apiName] as (opts: Record<string, unknown>) => unknown)(callOptions));
       }
       const mod = implementation!;
       if (entry.effect === 'write') return mod.main!(options, hooks);
@@ -362,7 +456,13 @@ export async function getOperation(name: string): Promise<OperationDefinition> {
           throw new TypeError('Export requires a server-owned outputPath');
         }
         options.output = hooks.outputPath;
-        if (['packing_detail_export', 'sales_volume_ranking', 'market_order_export'].includes(entry.name)) {
+        if ([
+          'packing_detail_export',
+          'sales_volume_ranking',
+          'market_order_export',
+          'export_packing_freeze',
+          'export_product_declaration_archive',
+        ].includes(entry.name)) {
           options.onProgress = hooks.onProgress;
         }
       }

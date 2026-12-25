@@ -14,6 +14,7 @@ import {
   salesVolumeRanking,
 } from '../src/index.ts';
 import { summarize } from '../src/stocking-assembly-inbound.ts';
+import { writeTable } from '../src/xlsx-merge.ts';
 import type { PackingExportProgress } from '../src/packing-detail-export.ts';
 import type { PackingOrderListOptions } from '../src/packing-order-list.ts';
 
@@ -21,6 +22,7 @@ const root = path.resolve(import.meta.dir, '..');
 const srcRoot = path.join(root, 'src');
 
 test('outer package export submits flow status and downloads the matching task', async () => {
+  const sampleXlsx = writeTable([['sku', 'flow_status'], ['DEMO-PACK', '2']]);
   let submitted = false;
   const server = http.createServer((request, response) => {
     const url = new URL(request.url || '/', `http://${request.headers.host}`);
@@ -49,7 +51,7 @@ test('outer package export submits flow status and downloads the matching task',
       response.end(JSON.stringify({ code: 200, data: {} }));
     } else if (route === '/settings/download-center/download-file') {
       response.setHeader('content-disposition', 'attachment; filename=pack.xlsx');
-      response.end('PKsample');
+      response.end(sampleXlsx);
     } else {
       response.statusCode = 404;
       response.end('{}');
@@ -61,7 +63,7 @@ test('outer package export submits flow status and downloads the matching task',
   try {
     const result = await exportOuterPackages({ token: 'test-token', flowStatus: '2' });
     assert.equal(result.taskId, '43');
-    assert.equal(result.file.toString(), 'PKsample');
+    assert.deepEqual(Buffer.from(result.file), sampleXlsx);
     await assert.rejects(exportOuterPackages({ token: 'test-token', flowStatus: '9' }), /flowStatus/);
   } finally {
     if (previous === undefined) delete process.env.NEW_ERP_BASE_URL;
@@ -71,6 +73,7 @@ test('outer package export submits flow status and downloads the matching task',
 });
 
 test('product export submits selected fields and downloads the completed task', async () => {
+  const sampleXlsx = writeTable([['sku', 'price'], ['DEMO-SKU', '12.5']]);
   let submitted = false;
   let exportRoute = '/products/game-product-list/product-export';
   const server = http.createServer((request, response) => {
@@ -87,6 +90,7 @@ test('product export submits selected fields and downloads the completed task', 
                     id: 42,
                     route_url: exportRoute.slice(1),
                     field_selects: '{"basic":["sku","price"]}',
+                    add_condition: '{"data_range_type":"1","inventory_display_mode":"1","export_data_type":"1"}',
                     status: '3',
                   },
                 ]
@@ -107,7 +111,7 @@ test('product export submits selected fields and downloads the completed task', 
       });
     } else if (route === '/settings/download-center/download-file') {
       response.setHeader('content-disposition', 'attachment; filename=products.xlsx');
-      response.end('PKsample');
+      response.end(sampleXlsx);
     } else {
       response.statusCode = 404;
       response.end('{}');
@@ -119,12 +123,12 @@ test('product export submits selected fields and downloads the completed task', 
   try {
     const result = await exportGameProducts({ token: 'test-token', fields: ['sku', 'price'] });
     assert.equal(result.taskId, '42');
-    assert.equal(result.file.toString(), 'PKsample');
+    assert.deepEqual(Buffer.from(result.file), sampleXlsx);
     submitted = false;
     exportRoute = '/products/game-product-list/disuse-product-export';
     const retired = await exportGameProducts({ token: 'test-token', fields: ['sku', 'price'], disused: true });
     assert.equal(retired.taskId, '42');
-    assert.equal(retired.file.toString(), 'PKsample');
+    assert.deepEqual(Buffer.from(retired.file), sampleXlsx);
   } finally {
     if (previous === undefined) delete process.env.NEW_ERP_BASE_URL;
     else process.env.NEW_ERP_BASE_URL = previous;

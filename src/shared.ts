@@ -459,6 +459,16 @@ export function getTokenFromArgs(args: AuthTokenArgs = {}): string | null {
 }
 
 export async function resolveToken(args: AuthTokenArgs = {}): Promise<string> {
+  const context = erpContext.getStore();
+  if (context && !context.token && context.getSession) {
+    const signal = combineSignals(args.signal, context.signal);
+    const session = await awaitWithSignal(context.getSession(), signal);
+    if (!session?.token) {
+      throw new AuthRequiredError(new URL(context.baseUrl).host, 'ERP session did not provide a token');
+    }
+    context.token = session.token;
+    return session.token;
+  }
   return getTokenFromArgs(args) || (await loginToken(args)).token;
 }
 

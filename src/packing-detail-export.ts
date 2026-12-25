@@ -1,15 +1,23 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
-import {
-  ArgumentError,
+import erpClient, {
+  AuthRequiredError,
   CommandExecutionError,
   positiveInteger,
   redactSensitiveText,
   resolveToken,
   requestJson,
-  requiredString,
-  erpFetch,
 } from './shared.ts';
+import {
+  combineAbortSignals,
+  downloadExportWorkbook,
+  ensureOutputPathAvailable,
+  findReusableActiveTask,
+  isExistingTaskMessage,
+  resolveExportOutputPath,
+  sleepWithSignal,
+  throwIfAborted,
+  type DownloadCenterTaskRow,
+} from './export-center.ts';
 import {
   main as packingOrderList,
   args as listArgs,
@@ -34,7 +42,9 @@ export interface PackingExportResult {
   boxes: number;
   file?: Uint8Array | null;
   output?: string | null;
+  outputPath?: string | null;
   bytes?: number;
+  reused?: boolean;
   [key: string]: unknown;
 }
 
@@ -53,7 +63,9 @@ export interface PackingAccountSplitParams {
 
 export interface PackingDetailExportOptions extends PackingOrderListOptions {
   output?: string;
+  outputPath?: string;
   pollMs?: number;
+  pollIntervalMs?: number;
   timeoutMs?: number;
   taskId?: string;
   beforeSubmit?: () => void | Promise<void>;
@@ -74,18 +86,16 @@ export const args: ArgSpec[] = [
 export async function main(options: PackingDetailExportOptions = {}): Promise<PackingExportResult> {
   // Upstream /warehouse/packing-order/down-packing-detail rejects packingNo-only calls with "请选择项目", so all 4 history scope fields remain required.
   const query: PackingOrderQuery = { ...packingQuery(options), ...historyQuery(options) };
-  const pollMs = positiveInteger(options.pollMs, 3000, 'pollMs');
+  const pollMs = positiveInteger(options.pollIntervalMs ?? options.pollMs, 3000, 'pollMs');
   const timeoutMs = positiveInteger(options.timeoutMs, 20 * 60_000, 'timeoutMs');
   const resumeId = options.taskId === undefined ? null : selectionValue(options.taskId, 'taskId');
-  const output = options.output ? path.resolve(requiredString(options.output, 'output')) : null;
+  const output = resolveExportOutputPath(options);
   if (output) {
-    try {
-      await fs.access(output);
-      throw new ArgumentError(`output already exists: ${output}`);
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
-    }
+    await ensureOutputPathAvailable(output);
   }
+  const effectiveSignal = combineAbortSignals(options.signal, erpClient.getErpSignal());
+  throwIfAborted(effectiveSignal, 'ERP packing export aborted');
+
   if (typeof options.accountSplit === 'function' && !resumeId) {
     const [start, end] = String(query.scan_date || '').split(' & ');
     const result = await options.accountSplit({
@@ -98,6 +108,7 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
           startDate: range.start,
           endDate: range.end,
           output: undefined,
+          outputPath: undefined,
           accountSplit: undefined,
           beforeSubmit: ctx.beforeSubmit,
           onProgress:
@@ -110,34 +121,67 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
     if (output && Buffer.isBuffer(result.file)) {
       await fs.writeFile(output, result.file, { flag: 'wx', mode: 0o600 });
       const { file, ...rest } = result;
-      return { ...rest, output, bytes: file.length };
+      return { ...rest, output, outputPath: output, bytes: file.length };
     }
-    if (output && !Buffer.isBuffer(result.file)) return { ...result, file: undefined, output: null, bytes: 0 };
+    if (output && !Buffer.isBuffer(result.file)) {
+      return { ...result, file: undefined, output: null, outputPath: null, bytes: 0 };
+    }
     return result;
   }
-  const token = await resolveToken(options);
-  const listing = await packingOrderList({ ...options, token, page: 1, pageSize: 20, fetchAll: false });
+  const token = await resolveToken({ ...options, signal: effectiveSignal });
+  const listing = await packingOrderList({
+    ...options,
+    token,
+    signal: effectiveSignal,
+    page: 1,
+    pageSize: 20,
+    fetchAll: false,
+  });
   const boxes = listing.totalCount;
   if (!boxes && !resumeId) {
-    return { taskId: '', query, boxes: 0, ...(output ? { output: null, bytes: 0 } : { file: null }) };
+    return { taskId: '', query, boxes: 0, ...(output ? { output: null, outputPath: null, bytes: 0 } : { file: null }) };
   }
   const tasks = async (requestTimeoutMs = 120_000): Promise<RowRecord[]> => {
     const { data } = await requestJson(urlFor('/settings/download-center/index', { page: 1, pageSize: 100 }), {
       headers: { token },
       label: 'ERP 下载中心',
       timeoutMs: requestTimeoutMs,
+      signal: effectiveSignal,
     });
     if (!Array.isArray(data?.list)) throw new CommandExecutionError('ERP download center returned no task list');
     return data.list as RowRecord[];
   };
   const previous = new Set<string>();
+  let beforeRows: RowRecord[] = [];
+  let reuseExisting = false;
   if (!resumeId) {
-    for (const row of await tasks()) previous.add(String(row.id));
+    beforeRows = await tasks();
+    for (const row of beforeRows) previous.add(String(row.id));
     await options.beforeSubmit?.();
-    await requestJson(urlFor(route, query), { headers: { token }, label: 'ERP 装箱明细导出' });
+    try {
+      const submitted = (await requestJson(urlFor(route, query), {
+        headers: { token },
+        label: 'ERP 装箱明细导出',
+        signal: effectiveSignal,
+      })) as Record<string, unknown>;
+      const dataObj = submitted?.data && typeof submitted.data === 'object'
+        ? (submitted.data as Record<string, unknown>)
+        : null;
+      if (isExistingTaskMessage(`${String(submitted?.msg ?? '')} ${String(dataObj?.msg ?? '')}`)) {
+        reuseExisting = true;
+      }
+    } catch (error: unknown) {
+      if (error instanceof AuthRequiredError) throw error;
+      if (isExistingTaskMessage(error instanceof Error ? error.message : String(error))) {
+        reuseExisting = true;
+      } else {
+        throw error;
+      }
+    }
   }
   const deadline = Date.now() + timeoutMs;
   const remaining = (): number => {
+    throwIfAborted(effectiveSignal, 'ERP packing export aborted');
     if (Date.now() >= deadline) throw new CommandExecutionError(`ERP packing export timed out after ${timeoutMs}ms`);
     return Math.max(1, Math.min(120_000, deadline - Date.now()));
   };
@@ -155,7 +199,14 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
     }
   };
   const findOlderTask = async (id: string): Promise<RowRecord | null> => {
-    const paging = { token, pageSize: 100, fetchAll: true, maxPages: 1000, timeoutMs: remaining() };
+    const paging = {
+      token,
+      signal: effectiveSignal,
+      pageSize: 100,
+      fetchAll: true,
+      maxPages: 1000,
+      timeoutMs: remaining(),
+    };
     for await (const page of queryPages('/settings/download-center/index', {}, paging)) {
       remaining();
       const match = page.list.find((row) => String(row.id) === id);
@@ -166,8 +217,52 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
   };
   let task: RowRecord | undefined | null;
   let taskId: string | null = resumeId;
+  let reused = false;
   let reported = false;
+  let pendingInitialTaskCheck = false;
+
+  if (reuseExisting) {
+    const currentRows = await tasks(remaining());
+    const activeMatch =
+      findReusableActiveTask(
+        currentRows as DownloadCenterTaskRow[],
+        (row) => matchesQuery(row),
+        'ERP packing export',
+      )
+      || findReusableActiveTask(
+        beforeRows as DownloadCenterTaskRow[],
+        (row) => matchesQuery(row),
+        'ERP packing export',
+      );
+    if (!activeMatch || !activeMatch.id) {
+      throw Object.assign(
+        new CommandExecutionError('ERP packing export already has a running download task that does not match this query'),
+        { code: 'EXPORT_BUSY' },
+      );
+    }
+    taskId = String(activeMatch.id);
+    reused = true;
+    task = currentRows.find((row) => String(row.id) === taskId) || (activeMatch as RowRecord);
+    pendingInitialTaskCheck = true;
+  }
+
   while (Date.now() < deadline) {
+    throwIfAborted(effectiveSignal, 'ERP packing export aborted');
+    if (pendingInitialTaskCheck && task) {
+      pendingInitialTaskCheck = false;
+      if (!reported) {
+        await options.onProgress?.({ stage: 'waiting', boxes, taskId });
+        reported = true;
+      }
+      if (String(task.status) === '3') break;
+      if (String(task.status) === '4') {
+        throw new CommandExecutionError(
+          `ERP packing export task ${task.id} failed: ${redactSensitiveText(task.error_reason || 'unknown reason', [token])}`,
+        );
+      }
+      await sleepWithSignal(Math.min(pollMs, Math.max(0, deadline - Date.now())), effectiveSignal);
+    }
+
     const rows = await tasks(Math.max(1, Math.min(120_000, deadline - Date.now())));
     if (taskId) {
       task = rows.find((row) => String(row.id) === taskId) || (await findOlderTask(taskId));
@@ -192,22 +287,27 @@ export async function main(options: PackingDetailExportOptions = {}): Promise<Pa
         `ERP packing export task ${task.id} failed: ${redactSensitiveText(task.error_reason || 'unknown reason', [token])}`,
       );
     }
-    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+    await sleepWithSignal(Math.min(pollMs, Math.max(0, deadline - Date.now())), effectiveSignal);
   }
   if (!task || String(task.status) !== '3') {
     throw new CommandExecutionError(`ERP packing export timed out after ${timeoutMs}ms`);
   }
   await options.onProgress?.({ stage: 'download', boxes, taskId: String(task.id) });
-  const response = await erpFetch(urlFor('/settings/download-center/download-file', { id: task.id }), {
-    headers: { token },
-    redirect: 'error',
-    signal: AbortSignal.timeout(120_000),
+  const downloaded = await downloadExportWorkbook({
+    downloadUrl: urlFor('/settings/download-center/download-file', { id: task.id }),
+    authToken: token,
+    label: 'ERP packing export',
+    timeoutMs: remaining(),
+    signal: effectiveSignal,
+    outputPath: output,
+    requireAttachmentHeader: true,
+    validateZipStructure: false,
   });
-  if (!response.ok || !/attachment/i.test(response.headers.get('content-disposition') || '')) {
-    throw new CommandExecutionError(`ERP packing export download failed: HTTP ${response.status}`);
-  }
-  const file = Buffer.from(await response.arrayBuffer());
-  if (file.subarray(0, 2).toString() !== 'PK') throw new CommandExecutionError('ERP packing export is not an XLSX file');
-  if (output) await fs.writeFile(output, file, { flag: 'wx', mode: 0o600 });
-  return { taskId: String(task.id), query, boxes, ...(output ? { output, bytes: file.length } : { file }) };
+  return {
+    taskId: String(task.id),
+    query,
+    boxes,
+    ...(reused ? { reused: true } : {}),
+    ...(output ? { output, outputPath: output, bytes: downloaded.bytes } : { file: downloaded.file }),
+  };
 }
